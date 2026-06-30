@@ -130,6 +130,10 @@ struct Attention {
     hidden_size: usize,
     rotary_emb: Arc<RotaryEmbedding>,
     kv_cache: Option<(Tensor, Tensor)>,
+    /// Per-key attention mass from the last multi-token (prefill) forward:
+    /// `last_importance[j]` = total attention every query/head paid to key
+    /// position `j`. The H2O eviction signal — captured only at prefill.
+    last_importance: Option<Vec<f32>>,
 }
 
 impl Attention {
@@ -155,6 +159,7 @@ impl Attention {
             hidden_size: hidden_sz,
             rotary_emb,
             kv_cache: None,
+            last_importance: None,
         })
     }
 
@@ -206,6 +211,13 @@ impl Attention {
                 Some(mask) => attn_weights.broadcast_add(mask)?,
             };
             let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+            if q_len > 1 {
+                // Accumulate per-key attention mass over [batch, heads, query] →
+                // [kv_len]. Only meaningful at prefill; left untouched on single
+                // token steps so it keeps reflecting the document.
+                let imp = attn_weights.sum(0)?.sum(0)?.sum(0)?.to_dtype(DType::F32)?;
+                self.last_importance = Some(imp.to_vec1::<f32>()?);
+            }
             attn_weights.matmul(&value_states)?
         };
         attn_output
@@ -390,6 +402,15 @@ impl Model {
             .collect()
     }
 
+    /// Per-layer key-importance from the last prefill (per kv position). A layer
+    /// is an empty vec if it has not run a multi-token forward.
+    pub fn kv_importance(&self) -> Vec<Vec<f32>> {
+        self.layers
+            .iter()
+            .map(|l| l.self_attn.last_importance.clone().unwrap_or_default())
+            .collect()
+    }
+
     /// Restore each decoder layer's KV-cache. `kvs.len()` must equal the layer
     /// count — otherwise `zip` would silently leave trailing layers stale.
     pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {
@@ -446,6 +467,10 @@ impl ModelForCausalLM {
 
     pub fn export_kv(&self) -> Vec<Option<(Tensor, Tensor)>> {
         self.base_model.export_kv()
+    }
+
+    pub fn kv_importance(&self) -> Vec<Vec<f32>> {
+        self.base_model.kv_importance()
     }
 
     pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {

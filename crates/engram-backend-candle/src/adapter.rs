@@ -200,56 +200,115 @@ impl CandleBackend {
         &self,
         state: &RuntimeState,
         c: Compression,
+        layers: Option<(usize, usize)>,
     ) -> Result<(RuntimeState, CompressionStats)> {
         use std::collections::HashMap;
+        if let Compression::Text { .. } = c {
+            bail!("text baseline is not a KV transform — handle it before degrade_state");
+        }
         let full_bytes = state.kv_blob.len();
         let map: HashMap<String, Tensor> =
             candle_core::safetensors::load_buffer(&state.kv_blob, &self.device)?;
         // KV layout is [batch, kv_heads, seq, head_dim]; seq (dim 2) = positions.
         let orig_seq = map.get("0.k").map(|t| t.dims()[2]).unwrap_or(0);
+        // `--layers A:B` restricts compression to a depth band; other layers stay
+        // full. Lets us ask *where* in the stack the understanding tolerates loss.
+        let in_band = |i: usize| layers.is_none_or(|(a, b)| i >= a && i < b);
+        // Per-layer attention mass from the doc prefill — only needed for H2O.
+        let importance: Vec<Vec<f32>> = if matches!(c, Compression::Evict { importance: true, .. }) {
+            self.model.kv_importance()
+        } else {
+            Vec::new()
+        };
 
         let mut out: HashMap<String, Tensor> = HashMap::new();
-        let mut quant_elems = 0usize;
-        let mut quant_scales = 0usize;
+        let mut eff_bytes = 0usize;
+        let mut kept_tokens = orig_seq;
         let n = self.cfg.num_hidden_layers;
         for i in 0..n {
             for which in ["k", "v"] {
                 let key = format!("{i}.{which}");
                 let Some(t) = map.get(&key) else { continue };
-                let nt = match c {
-                    Compression::None => t.clone(),
-                    Compression::Int8 | Compression::Int4 => {
-                        // Symmetric per-tensor quant: q = round(x/scale), scale = max|x|/levels.
-                        let levels = if c == Compression::Int4 { 7.0f32 } else { 127.0 };
-                        let shape = t.dims().to_vec();
-                        let flat = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
-                        let maxabs = flat.iter().fold(0f32, |m, &x| m.max(x.abs()));
-                        let scale = if maxabs > 0.0 { maxabs / levels } else { 1.0 };
-                        let deq: Vec<f32> = flat
-                            .iter()
-                            .map(|&x| ((x / scale).round().clamp(-levels, levels)) * scale)
-                            .collect();
-                        quant_elems += flat.len();
-                        quant_scales += 1;
-                        Tensor::from_vec(deq, shape, &self.device)?.to_dtype(t.dtype())?
-                    }
-                    Compression::Evict { keep, sink } => {
-                        let seq = t.dims()[2];
-                        let kept = keep.min(seq);
-                        if kept >= seq {
-                            t.clone()
-                        } else if sink == 0 {
-                            t.narrow(2, seq - kept, kept)?
-                        } else {
-                            // First `s` sink tokens + last `recent` tokens (recent >= 1).
-                            let s = sink.min(kept - 1);
-                            let recent = kept - s;
-                            let head = t.narrow(2, 0, s)?;
-                            let tail = t.narrow(2, seq - recent, recent)?;
-                            Tensor::cat(&[&head, &tail], 2)?
+                let elems = t.elem_count();
+                let (nt, tbytes): (Tensor, usize) = if c == Compression::None || !in_band(i) {
+                    (t.clone(), elems * 4)
+                } else {
+                    match c {
+                        Compression::Quant { bits, per_vector } => {
+                            // Symmetric quant: q = round(x/scale), scale = max|x|/levels.
+                            // per_vector scopes the scale to each head_dim vector.
+                            let levels = if bits == 4 { 7.0f32 } else { 127.0 };
+                            let shape = t.dims().to_vec();
+                            let hd = *shape.last().unwrap_or(&1);
+                            let flat = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                            let mut deq = vec![0f32; flat.len()];
+                            let mut nscales = 0usize;
+                            let group = if per_vector { hd.max(1) } else { flat.len().max(1) };
+                            for (gi, chunk) in flat.chunks(group).enumerate() {
+                                let maxabs = chunk.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                                let scale = if maxabs > 0.0 { maxabs / levels } else { 1.0 };
+                                for (j, &x) in chunk.iter().enumerate() {
+                                    deq[gi * group + j] =
+                                        ((x / scale).round().clamp(-levels, levels)) * scale;
+                                }
+                                nscales += 1;
+                            }
+                            let payload = if bits == 4 { elems / 2 } else { elems };
+                            let nt = Tensor::from_vec(deq, shape, &self.device)?.to_dtype(t.dtype())?;
+                            (nt, payload + nscales * 4)
                         }
+                        Compression::Evict { keep, sink, importance: use_imp } => {
+                            let seq = t.dims()[2];
+                            let kept = keep.min(seq);
+                            kept_tokens = kept;
+                            let scores = importance.get(i).filter(|s| s.len() == seq);
+                            let nt = if kept >= seq {
+                                t.clone()
+                            } else if let (true, Some(scores)) = (use_imp, scores) {
+                                // H2O: keep `sink` front tokens + the top (kept-sink)
+                                // key positions by accumulated attention mass.
+                                let s = sink.min(kept - 1);
+                                let mut idx: Vec<u32> = (0..s.min(seq) as u32).collect();
+                                let mut rest: Vec<usize> = (s..seq).collect();
+                                rest.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                                for &j in rest.iter().take(kept - s) {
+                                    idx.push(j as u32);
+                                }
+                                idx.sort_unstable();
+                                let idx_t = Tensor::new(idx.as_slice(), &self.device)?;
+                                t.index_select(&idx_t, 2)?
+                            } else if sink == 0 {
+                                t.narrow(2, seq - kept, kept)?
+                            } else {
+                                // First `s` sink tokens + last `recent` tokens (recent >= 1).
+                                let s = sink.min(kept - 1);
+                                let recent = kept - s;
+                                let head = t.narrow(2, 0, s)?;
+                                let tail = t.narrow(2, seq - recent, recent)?;
+                                Tensor::cat(&[&head, &tail], 2)?
+                            };
+                            let bytes = nt.elem_count() * 4;
+                            (nt, bytes)
+                        }
+                        Compression::Noise { pct } => {
+                            // Multiplicative uniform perturbation x·(1 ± pct%).
+                            let shape = t.dims().to_vec();
+                            let flat = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                            let sigma = pct as f32 / 100.0;
+                            let mut rng = StdRng::seed_from_u64(0xE700 + i as u64);
+                            let noisy: Vec<f32> = flat
+                                .iter()
+                                .map(|&x| x * (1.0 + sigma * (rng.gen::<f32>() * 2.0 - 1.0)))
+                                .collect();
+                            let nt =
+                                Tensor::from_vec(noisy, shape, &self.device)?.to_dtype(t.dtype())?;
+                            (nt, elems * 4)
+                        }
+                        // None / Text handled above; unreachable here.
+                        _ => (t.clone(), elems * 4),
                     }
                 };
+                eff_bytes += tbytes;
                 out.insert(key, nt.contiguous()?);
             }
         }
@@ -257,19 +316,7 @@ impl CandleBackend {
             bail!("no KV-cache to compress — generate at least one token first");
         }
 
-        let kept_tokens = match c {
-            Compression::Evict { keep, .. } => keep.min(orig_seq),
-            _ => orig_seq,
-        };
-        let effective_bytes = match c {
-            Compression::None => full_bytes,
-            // int8 = 1 byte/elem, int4 = 0.5 byte/elem, + one f32 scale per tensor.
-            Compression::Int8 => quant_elems + quant_scales * 4,
-            Compression::Int4 => quant_elems / 2 + quant_scales * 4,
-            // blob scales linearly with retained positions.
-            Compression::Evict { .. } if orig_seq > 0 => full_bytes * kept_tokens / orig_seq,
-            Compression::Evict { .. } => full_bytes,
-        };
+        let effective_bytes = if c == Compression::None { full_bytes } else { eff_bytes };
 
         let kv_blob = safetensors::tensor::serialize(&out, None)
             .map_err(|e| anyhow!("serialize compressed kv-cache: {e}"))?;

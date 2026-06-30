@@ -47,33 +47,65 @@ fn new_bus(style: &str) -> Bus {
     bus
 }
 
-/// Parse `--compress`: `none` | `int8` | `int4` | `evict:K[:S]` (keep K KV
-/// tokens: the first S "attention sink" tokens + the most recent K−S; S
-/// defaults to 0 = pure recency / sliding window).
+/// Parse `--compress`:
+/// `none` | `int8` | `int4` | `int8ch` | `int4ch` (ch = per-vector scale) |
+/// `evict:K[:S]` (keep K KV tokens: first S sink + most recent K−S) |
+/// `text[:K]` (text baseline: re-prefill the last K doc tokens; K omitted = all).
 fn parse_compression(s: &str) -> Result<Compression> {
     match s {
         "none" => Ok(Compression::None),
-        "int8" => Ok(Compression::Int8),
-        "int4" => Ok(Compression::Int4),
+        "int8" => Ok(Compression::Quant { bits: 8, per_vector: false }),
+        "int4" => Ok(Compression::Quant { bits: 4, per_vector: false }),
+        "int8ch" => Ok(Compression::Quant { bits: 8, per_vector: true }),
+        "int4ch" => Ok(Compression::Quant { bits: 4, per_vector: true }),
+        "text" => Ok(Compression::Text { keep: usize::MAX }),
+        other if other.starts_with("text:") => {
+            let keep = other[5..].parse::<usize>().context("text:K — K must be a positive integer")?;
+            anyhow::ensure!(keep >= 1, "text:K — K must be >= 1");
+            Ok(Compression::Text { keep })
+        }
+        other if other.starts_with("noise:") => {
+            let pct = other[6..].parse::<usize>().context("noise:P — P must be an integer percent")?;
+            Ok(Compression::Noise { pct })
+        }
         other => {
-            let rest = other
-                .strip_prefix("evict:")
-                .context("compress must be none | int8 | int4 | evict:K[:S]")?;
+            // evict:K[:S] (recency) or h2o:K[:S] (importance / heavy-hitter).
+            let (importance, rest) = match other.strip_prefix("h2o:") {
+                Some(r) => (true, r),
+                None => (
+                    false,
+                    other.strip_prefix("evict:").context(
+                        "compress must be none | int8 | int4 | int8ch | int4ch | evict:K[:S] | h2o:K[:S] | text[:K]",
+                    )?,
+                ),
+            };
             let mut parts = rest.split(':');
             let keep = parts
                 .next()
                 .unwrap_or("")
                 .parse::<usize>()
-                .context("evict:K — K must be a positive integer")?;
+                .context("K must be a positive integer")?;
             let sink = match parts.next() {
-                Some(s) => s.parse::<usize>().context("evict:K:S — S must be an integer")?,
+                Some(s) => s.parse::<usize>().context("S must be an integer")?,
                 None => 0,
             };
-            anyhow::ensure!(keep >= 1, "evict:K — K must be >= 1");
-            anyhow::ensure!(sink < keep, "evict:K:S — S must be < K (need room for >=1 recent token)");
-            Ok(Compression::Evict { keep, sink })
+            anyhow::ensure!(keep >= 1, "K must be >= 1");
+            anyhow::ensure!(sink < keep, "S must be < K (need room for >=1 non-sink token)");
+            Ok(Compression::Evict { keep, sink, importance })
         }
     }
+}
+
+/// Parse `--layers A:B` into a half-open layer band `[A, B)`; empty string = all.
+fn parse_layers(s: &str) -> Result<Option<(usize, usize)>> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let (a, b) = s.split_once(':').context("layers must be A:B")?;
+    let a = a.parse::<usize>().context("layers A:B — A must be an integer")?;
+    let b = b.parse::<usize>().context("layers A:B — B must be an integer")?;
+    anyhow::ensure!(a < b, "layers A:B — need A < B");
+    Ok(Some((a, b)))
 }
 
 fn parse_device(s: &str) -> Result<Device> {
@@ -225,10 +257,15 @@ enum Cmd {
         dir: String,
         #[arg(long, default_value = "out/probe_kl.csv")]
         out: String,
-        /// KV compression between freeze and restore: `none` (anchor) | `int8` |
-        /// `int4` | `evict:K[:S]` (keep K KV tokens: first S sink + last K−S).
+        /// State transform between freeze and restore: `none` | `int8` | `int4` |
+        /// `int8ch`/`int4ch` (per-vector scale) | `evict:K[:S]` (recency) |
+        /// `h2o:K[:S]` (heavy-hitter) | `text[:K]` (text baseline) | `noise:P`.
         #[arg(long, default_value = "none")]
         compress: String,
+        /// Restrict compression to layer band `A:B` (half-open); empty = all
+        /// layers. Probes *where* in the stack the state tolerates loss.
+        #[arg(long, default_value = "")]
+        layers: String,
     },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
@@ -342,6 +379,27 @@ fn baseline_answer(
 /// it from disk, then feed the question and **teacher-force** `answer` (feeding
 /// the baseline's tokens, not B's own argmax) so the two runs stay aligned
 /// position-by-position. Returns B's per-position distributions.
+/// Teacher-force `answer` from a starting distribution `dist0` (the next-token
+/// distribution for answer[0]), feeding the *given* answer tokens so the run
+/// stays position-aligned with the baseline. Returns one distribution per token.
+fn teacher_force(
+    b: &mut CandleBackend,
+    dist0: Vec<f32>,
+    answer: &[u32],
+) -> Result<Vec<Vec<f32>>> {
+    let greedy = SamplerConfig::greedy();
+    let mut dist = dist0;
+    let mut dists = Vec::with_capacity(answer.len());
+    for (i, &a) in answer.iter().enumerate() {
+        dists.push(inspector::softmax(&dist));
+        if i + 1 < answer.len() {
+            dist = b.step(a, &greedy)?.logits;
+        }
+    }
+    Ok(dists)
+}
+
+#[allow(clippy::too_many_arguments)] // a research harness knob-set; grouping would obscure it
 fn restored_answer_dists(
     b: &mut CandleBackend,
     doc: &[u32],
@@ -350,15 +408,29 @@ fn restored_answer_dists(
     id: &str,
     dir: &str,
     compression: Compression,
+    layers: Option<(usize, usize)>,
 ) -> Result<(Vec<Vec<f32>>, CompressionStats)> {
     let greedy = SamplerConfig::greedy();
-    // Read only the document, then freeze the post-understanding state…
+
+    // Text baseline: no KV restore at all. Re-prefill the (truncated) document
+    // text + question. Bytes = UTF-8 length of the stored text — the dense
+    // competitor the latent state has to beat.
+    if let Compression::Text { keep } = compression {
+        let k = keep.min(doc.len());
+        let kept_doc = &doc[doc.len() - k..];
+        b.prefill(doc, &greedy)?; // reference: what the full KV would have cost
+        let full_bytes = b.get_state()?.kv_blob.len();
+        let text_bytes = b.detokenize(kept_doc)?.len(); // String::len = UTF-8 byte count
+        let dist0 = condition(b, kept_doc, question)?;
+        let dists = teacher_force(b, dist0, answer)?;
+        return Ok((dists, CompressionStats { full_bytes, effective_bytes: text_bytes, kept_tokens: k }));
+    }
+
+    // KV path: read the doc, freeze, (optionally) compress, persist to disk,
+    // reload into the wiped model, ask the question, teacher-force the answer.
     b.prefill(doc, &greedy)?;
     let state = b.get_state()?;
-    // …optionally compress it (the curve point)…
-    let (state, stats) = b.degrade_state(&state, compression)?;
-    // …persist to disk and reload into the (state-wiped) model — the real
-    // persistence path, proving the (possibly compressed) blob is sufficient.
+    let (state, stats) = b.degrade_state(&state, compression, layers)?;
     let mut store = SnapshotStore::open(dir)?;
     store.write_state(id, None, &state, None)?;
     let reloaded = SnapshotStore::open(dir)?.read_state(id)?;
@@ -368,14 +440,8 @@ fn restored_answer_dists(
     for &q in question {
         dist = Some(b.step(q, &greedy)?.logits);
     }
-    let mut dist = dist.context("probe needs a non-empty --question")?;
-    let mut dists = Vec::with_capacity(answer.len());
-    for (i, &a) in answer.iter().enumerate() {
-        dists.push(inspector::softmax(&dist));
-        if i + 1 < answer.len() {
-            dist = b.step(a, &greedy)?.logits;
-        }
-    }
+    let dist = dist.context("probe needs a non-empty --question")?;
+    let dists = teacher_force(b, dist, answer)?;
     Ok((dists, stats))
 }
 
@@ -489,9 +555,10 @@ fn main() -> Result<()> {
             println!("text so far: {}{}", prompt, b.detokenize(&gen)?);
         }
 
-        Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out, compress } => {
+        Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out, compress, layers } => {
             anyhow::ensure!(answer_tokens >= 1, "--answer-tokens must be >= 1");
             let compression = parse_compression(&compress)?;
+            let layer_band = parse_layers(&layers)?;
             let doc = match &doc_file {
                 Some(path) => std::fs::read_to_string(path)
                     .with_context(|| format!("read doc file {path}"))?,
@@ -512,8 +579,9 @@ fn main() -> Result<()> {
             // B — snapshot the post-doc state to disk (optionally compressed),
             // reload, ask the question, teacher-forced on A's answer so the
             // per-position distributions line up.
-            let (dists_b, stats) =
-                restored_answer_dists(&mut b, &doc_tok, &q_tok, &answer, &id, &dir, compression)?;
+            let (dists_b, stats) = restored_answer_dists(
+                &mut b, &doc_tok, &q_tok, &answer, &id, &dir, compression, layer_band,
+            )?;
 
             // Per-position KL(A || B) + top-1 agreement + exact answer match.
             let mut kls = Vec::with_capacity(answer.len());
@@ -539,13 +607,15 @@ fn main() -> Result<()> {
             std::fs::write(&out, csv)?;
 
             let ratio = stats.effective_bytes as f64 / stats.full_bytes as f64;
+            let factor = stats.full_bytes as f64 / stats.effective_bytes.max(1) as f64;
             let bpt_full = stats.full_bytes as f64 / doc_tok.len().max(1) as f64;
             let bpt_eff = stats.effective_bytes as f64 / doc_tok.len().max(1) as f64;
+            let band = layer_band.map_or_else(|| "all".to_string(), |(a, c)| format!("{a}:{c}"));
 
-            println!("\n=== Probe: fidelity vs. compression (compress={compress}) ===");
+            println!("\n=== Probe: fidelity vs. compression (compress={compress}, layers={band}) ===");
             println!("answer (baseline) : {}", b.detokenize(&answer)?);
             println!("answer (restored) : {}", b.detokenize(&b_answer)?);
-            println!("\nKV bytes     : {} → {} ({:.1}% of full)", stats.full_bytes, stats.effective_bytes, ratio * 100.0);
+            println!("\nstored bytes : {} → {} ({:.2}% of full · {factor:.0}× smaller)", stats.full_bytes, stats.effective_bytes, ratio * 100.0);
             println!("bytes/token  : {bpt_full:.0} → {bpt_eff:.0}  (kept {}/{} tokens)", stats.kept_tokens, doc_tok.len());
             println!("mean KL(A‖B) : {mean:.3e} nats");
             println!("max  KL(A‖B) : {max:.3e} nats");

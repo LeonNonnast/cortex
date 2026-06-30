@@ -1,0 +1,114 @@
+# engram — Research-Roadmap
+
+> **Begleitdokument zu** `SPEC.md` / `BUILD-PLAN.md` · **Stand:** 2026-06-30
+> Der MVP (Slices 0–3) ist fertig. Dieses Dokument steuert die *Forschung* darauf.
+
+---
+
+## Forschungsziel
+
+> **Was ist die kleinste Menge an Information, die gespeichert werden muss, damit ein
+> Modell (gleiche Gewichte, neue Session) einen bereits erreichten Denkzustand wieder
+> einnehmen kann?**
+
+Training konserviert Wissen in den Gewichten (semantisch / langfristig). Wir untersuchen,
+ob Inferenz Verständnis als wiederverwendbaren, persistierbaren Laufzeitzustand konserviert
+(episodisch / Arbeitsgedächtnis). Wir behaupten *nicht*, dass heutige Modelle einen dauerhaft
+speicherbaren „Verständniszustand" besitzen — das ist die Frage.
+
+**„Verstehen" — operationale Definition:** Ein gespeicherter Zustand *R* trägt das Verständnis
+gdw. ein aus *R* fortgesetztes Modell auf einer gehaltenen Probe-Fragenmenge ununterscheidbar
+antwortet von einem Modell, das die Quelle real verarbeitet hat. Maß: **per-Position-KL** der
+Output-Verteilung gegen den ununterbrochenen Lauf (+ Exact-Match / Top-1).
+
+---
+
+## Mess-Instrument (steht)
+
+`engram probe` — liest Doc + Frage, friert den Zustand ein, lädt von Platte neu, stellt die
+Frage; teacher-forced auf dieselbe Antwort, misst per-Position-KL. Doc und Frage werden getrennt
+tokenisiert und identisch eingespeist → Anker bit-genau. Methodisch: **erfundener Fakt** mittig im
+Doc, damit eine korrekte Antwort beweist, dass der *Zustand* das Verständnis trug, nicht das Pretraining.
+
+Transformationen (`--compress`, zwischen Freeze und Restore):
+`none` · `int8`/`int4` · `int8ch`/`int4ch` (per-Vector-Skala) · `evict:K[:S]` (recency + sink) ·
+`h2o:K[:S]` (heavy-hitter) · `text[:K]` (Text-Baseline) · `noise:P` (State-Perturbation).
+`--layers A:B` beschränkt die Transformation auf ein Tiefenband.
+
+---
+
+## Bisherige Ergebnisse (Qwen2.5-1.5B, CPU F32, 197-Token-Doc, erfundener Mitte-Fakt)
+
+| Strategie | % Bytes | Faktor | mean KL | Fakt? | Lesart |
+|---|---|---|---|---|---|
+| none (Anker) | 100 | 1× | 0 | ✓ | 100 % Fidelität @ 57.366 B/Token |
+| **text (voll)** | **0,01** | **10.753×** | **0** | ✓ | Text schlägt KV-Speicher um ~4 Größenordnungen, verlustfrei |
+| text:50 | 0,00 | 40.506× | 3,33 | ✗ | gekürzter Text verliert den Fakt |
+| **int8ch** | 26 | 4× | **4,0e-3** | ✓ | per-Vector-int8, quasi verlustfrei |
+| int8 | 25 | 4× | 1,4e-2 | ✓ | per-Tensor-int8 |
+| **int4ch** | 13 | 8× | **4,2e-1** | ✓ | per-Vector rettet int4 (~12× besser als per-Tensor) |
+| int4 | 12,5 | 8× | 5,3e0 | ✗ | per-Tensor-int4 kollabiert (Skalen-Artefakt) |
+| int4 layers 0:14 | 56 | 2× | 5,5e0 | ✗ | **frühe Layer hochsensibel** |
+| int4 layers 14:28 | 56 | 2× | 3,5e-1 | ✗ | späte Layer tolerant — ~16× Unterschied |
+| evict:150 / :100 / :50 (recency) | 76 / 51 / 25 | — | 1,4 / 6,7 / 9,6 | ✗ | wirft Doc-Anfang weg |
+| evict:150:4 / :100:4 / :50:4 (sink) | 76 / 51 / 25 | — | **0,05** / 2,7 / 3,6 | ✓/✗/✗ | sink gewinnt bei großem Budget |
+| h2o:150:4 / :100:4 / :50:4 | 76 / 51 / 25 | — | 0,34 / **1,4** / **2,8** | ✗ | heavy-hitter gewinnt bei knappem Budget |
+| noise:5 / noise:20 (Edit) | 100 | 1× | 1,2 / 7,7 | ✗ | Zustand nicht rauschrobust — ±5 % schon schädlich |
+
+### Kernbefunde
+1. **int8/int8ch dominieren die Pareto-Front** bei *KV*-Kompression: ~4× kleiner, quasi verlustfrei, Fakt rekonstruiert.
+2. **Die int4-Klippe war ein per-Tensor-Skalen-Artefakt** — per-Vector-int4 (int4ch) rettet sie ~12× und holt den Fakt zurück.
+3. **Strategie schlägt Menge** bei Eviction: Sink/H2O ≫ naive recency. Crossover: **sink** gewinnt bei großem Budget (Kontiguität), **H2O** (heavy-hitter) bei knappem. Noise-Editing zeigt: der Zustand ist nicht rauschrobust (±5 % → KL 1,2), Verständnis lebt in präzisen Werten — gezieltes Steering muss der Mannigfaltigkeit folgen.
+4. **Der Engramm sitzt vorne:** int4 nur auf den frühen Layern zerstört Verständnis (KL 5,5), nur auf den späten kaum (KL 0,35) — bei identischem Byte-Budget.
+5. **⚠️ Der Pivot — Text gewinnt bei reiner Doc-Speicherung:** das Doc als Text ist ~4 Größenordnungen kleiner als der volle KV und beim Neu-Prefillen verlustfrei. **engrams Wert liegt also NICHT in der Speichergröße**, sondern in (a) **Compute-Amortisation** (einmal verstehen, viele Branches/Sessions ohne Re-Prefill) und (b) **Zuständen, die aus keinem Text rekonstruierbar sind** (Sampling-RNG, editierte/gesteuerte Zustände, Verständnis das in keinem Text steht). Diese Erkenntnis ist die wichtigste des Projekts und schärft die nächsten Phasen.
+
+---
+
+## Roadmap
+
+Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht gebaut
+
+### Phase 1 — Messung vertrauenswürdig machen
+- ✅ **1.1 Text-Baseline** (`text[:K]`) — der entscheidende Vergleich; Befund #5.
+- ✅ **1.3 Task-Metrik** — Exact-Match / Top-1 neben KL.
+- 🔬 **1.2 Probe-Set statt Probe** — M Docs × mehrere Fragen, Fakten an Anfang/Mitte/Ende, erfunden + real; Aggregat-Fidelität. *Macht jeden Befund statistisch statt anekdotisch.*
+
+### Phase 2 — Front verschieben
+- ✅ **2.1 Per-Vector-Quant** (`int8ch`/`int4ch`) — Befund #2.
+- ✅ **2.2 H2O / Importance-Eviction** (`h2o:K[:S]`) — Attention-Mass akkumuliert im Forward.
+- 🔬 **2.3 Quant × Eviction kombiniert** — orthogonale Achsen multiplizieren (z. B. int8ch + h2o).
+- 🔬 **per-Group-Quant** (Gruppen < head_dim) + asymmetrisch — int4 weiter nach links drücken.
+
+### Phase 3 — Lokalisieren: wo sitzt das Verständnis?
+- ✅ **3.1 Per-Layer-Sensitivität** (`--layers A:B`) — Befund #4: frühe Layer kritisch.
+- 🔬 **3.1b Feinkartierung** — pro Layer einzeln + Präzision über Tiefe staffeln (frühe Layer f16, späte int4).
+- 🔬 **3.2 Divergenz-Geometrie** — per-Layer-Cosine (`diff`) gegen KL korrelieren: sagt Latent-Divergenz voraus, wo Kompression bricht?
+
+### Phase 4 — Harte Front
+- ✅ **4.2 State-Editing (erste Stufe)** (`noise:P`) — Robustheit gegen Perturbation.
+- 🔬 **4.2b Gezieltes Editing/Steering** — Zustand Richtung gewünschter Repräsentation schieben (nicht zufällig); Zustände, die kein Prompt erzeugt.
+- 🔬 **4.3 Skalierung** — Docs mit mehreren hundert→tausend Tokens (Harness via `--doc-file` trägt das); größere Modelle; GPU (CUDA-Pfad existiert).
+- 📋 **4.1 Gelernte KV-Kompression** *(Spec, Mehr-Session)*:
+  Kleinen **Encoder** trainieren, der den KV-Cache in *k* gelernte „Gist"-Vektoren projiziert,
+  + Decoder, der daraus eine KV-Approximation rekonstruiert. Loss = KL des fortgesetzten Laufs
+  gegen den Voll-KV-Lauf (die `probe`-Metrik wird zur Trainings-Loss). Verlässt reine Inferenz
+  (Trainingsloop, Optimizer, candle-Autograd oder PyTorch-Seitenpfad). Konzeptuell verwandt mit
+  **Gist-Tokens** (Mu et al.) und dem **RecursiveLink** aus RecursiveMAS (arXiv:2604.25917) — der
+  Existenzbeweis, dass Latent-zu-Latent-Transfer lernbar ist. Erwartung: der eigentliche „minimal"-
+  Frontier deutlich unter int8ch — aber nur lohnend, *falls* es Text auf der Compute-Achse schlägt
+  (Befund #5).
+
+### Phase 5 — Vision (wenn der Kern trägt) — 📋 Spec
+- 📋 **5.1 MCP-Flight-Deck** — zweites Frontend, das *nur* das Tap-Protokoll spricht: ein MCP-Server,
+  der Snapshot/Branch/Resume/Probe als Tools exponiert. Beweist die Layer-Trennung doppelt und macht
+  latente Zustände als Dienst nutzbar. Baut komplett auf `engram-core`; kein Modell-Code nötig.
+- 📋 **5.2 Vela/ELIO-Anbindung** — Snapshot als Session-Memory. **Voraussetzung:** 5.1 (MCP) + Klärung
+  von Befund #5 (warum latent statt Text? → Compute-Amortisation über viele Sessions, oder
+  nicht-text-rekonstruierbare Zustände). Hängt an externen Systemen; erst wenn der Kern den Mehrwert
+  gegen die Text-Baseline belegt hat.
+
+---
+
+## Definition of Done (pro Schritt)
+Akzeptanz-Messung grün **und** `cargo clippy` (0 Warnungen) **und** `cargo build` sauber. Jeder
+Kurvenpunkt wird mit derselben `probe`-Harness gegen dieselbe Anker-Baseline gemessen.

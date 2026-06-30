@@ -109,15 +109,25 @@ pub struct RuntimeState {
 pub enum Compression {
     /// Keep the full f32 KV — the fidelity anchor (lossless).
     None,
-    /// Symmetric per-tensor int8 quantization, dequantized on restore (the model
-    /// sees int8-precision KV). ~4× smaller in principle.
-    Int8,
-    /// Symmetric per-tensor int4 quantization (levels −7..7). ~8× smaller.
-    Int4,
+    /// Symmetric quantization of the KV. `bits` ∈ {8, 4}. `per_vector` scales each
+    /// head_dim vector by its own max (per-(head,position) granularity) instead of
+    /// one scale per whole tensor — the fix for the per-tensor int4 cliff.
+    Quant { bits: u8, per_vector: bool },
     /// Token eviction: keep `keep` KV positions total — the first `sink` of them
     /// (StreamingLLM "attention sink" tokens) plus the most recent `keep - sink`.
     /// `sink = 0` is pure recency (sliding window). Byte savings ∝ keep / total.
-    Evict { keep: usize, sink: usize },
+    /// If `importance` is set, the recent window is replaced by the highest
+    /// attention-mass key positions (H2O-style heavy hitters).
+    Evict { keep: usize, sink: usize, importance: bool },
+    /// Not a KV transform: the text baseline. Re-prefill from the last `keep`
+    /// document tokens (no snapshot restore). The competitor latent state must
+    /// beat — text is ~four orders of magnitude denser per byte than the KV.
+    Text { keep: usize },
+    /// State-editing probe (not compression): perturb every KV value by a
+    /// uniform `±pct%`. Measures how robust the stored understanding is to an
+    /// edited state — the first step toward steering toward states no prompt
+    /// could produce. Bytes are unchanged.
+    Noise { pct: usize },
 }
 
 /// What a [`Compression`] cost and kept — the x-axis of the compression curve.
