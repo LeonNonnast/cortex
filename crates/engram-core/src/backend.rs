@@ -76,6 +76,11 @@ pub struct StepResult {
     pub token: u32,
     /// Hidden states per layer at the position that produced `token`.
     pub activations: LayerActivations,
+    /// The full next-token distribution as raw (pre-softmax) logits over the
+    /// vocabulary, for the position that produced `token`. This is what the
+    /// model "would say next"; fidelity metrics (KL between two runs) read it.
+    /// Independent of the sampler — `token` is one draw from this distribution.
+    pub logits: Vec<f32>,
 }
 
 /// The serializable payload of a snapshot.

@@ -166,6 +166,34 @@ enum Cmd {
         #[arg(long, default_value = "data/snapshots")]
         dir: String,
     },
+    /// Fidelity anchor (SPEC §11): read a document + question uninterrupted vs.
+    /// snapshot-after-doc → reload-from-disk → ask. Teacher-forces the same
+    /// answer in both and reports per-position KL. Full KV ⇒ KL≈0: the upper
+    /// bound (100% fidelity at 100% bytes) every compression point is measured
+    /// against.
+    Probe {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        /// The document the model "reads" (its understanding is what we freeze).
+        #[arg(long, default_value = "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.")]
+        doc: String,
+        /// Read the document from a file instead (takes precedence over --doc).
+        #[arg(long)]
+        doc_file: Option<String>,
+        /// The probe question asked after the document.
+        #[arg(long, default_value = "Question: Who is the tower named after? Answer:")]
+        question: String,
+        /// Number of answer tokens to score.
+        #[arg(long, default_value_t = 16)]
+        answer_tokens: usize,
+        /// Snapshot id the frozen post-document state is persisted under.
+        #[arg(long, default_value = "probe-doc")]
+        id: String,
+        #[arg(long, default_value = "data/snapshots")]
+        dir: String,
+        #[arg(long, default_value = "out/probe_kl.csv")]
+        out: String,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -233,6 +261,83 @@ fn generate(
         out.push(sr.token);
     }
     Ok(out)
+}
+
+/// Condition `b` on `doc` then `question` (each tokenized separately and fed
+/// the *same way* in every run, so the KV is position-identical and the anchor
+/// stays bit-exact), and return the raw logits for the first answer position.
+fn condition(b: &mut CandleBackend, doc: &[u32], question: &[u32]) -> Result<Vec<f32>> {
+    anyhow::ensure!(!doc.is_empty(), "probe needs a non-empty document");
+    anyhow::ensure!(!question.is_empty(), "probe needs a non-empty --question");
+    let greedy = SamplerConfig::greedy();
+    let mut dist = b.prefill(doc, &greedy)?.logits;
+    for &q in question {
+        dist = b.step(q, &greedy)?.logits;
+    }
+    Ok(dist)
+}
+
+/// Baseline (uninterrupted) condition: read doc+question in one continuous run,
+/// then greedily roll out `n` answer tokens, recording the next-token
+/// distribution that produced each. Returns `(answer_tokens, distributions)`.
+fn baseline_answer(
+    b: &mut CandleBackend,
+    doc: &[u32],
+    question: &[u32],
+    n: usize,
+) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+    let greedy = SamplerConfig::greedy();
+    let mut dist = condition(b, doc, question)?;
+    let mut answer = Vec::with_capacity(n);
+    let mut dists = Vec::with_capacity(n);
+    for i in 0..n {
+        let probs = inspector::softmax(&dist);
+        let a = inspector::argmax(&probs) as u32;
+        dists.push(probs);
+        answer.push(a);
+        if i + 1 < n {
+            dist = b.step(a, &greedy)?.logits;
+        }
+    }
+    Ok((answer, dists))
+}
+
+/// Restored condition: read the doc, freeze + persist the state to disk, reload
+/// it from disk, then feed the question and **teacher-force** `answer` (feeding
+/// the baseline's tokens, not B's own argmax) so the two runs stay aligned
+/// position-by-position. Returns B's per-position distributions.
+fn restored_answer_dists(
+    b: &mut CandleBackend,
+    doc: &[u32],
+    question: &[u32],
+    answer: &[u32],
+    id: &str,
+    dir: &str,
+) -> Result<Vec<Vec<f32>>> {
+    let greedy = SamplerConfig::greedy();
+    // Read only the document, then freeze the post-understanding state to disk…
+    b.prefill(doc, &greedy)?;
+    let state = b.get_state()?;
+    let mut store = SnapshotStore::open(dir)?;
+    store.write_state(id, None, &state, None)?;
+    // …and reload it from disk into the (state-wiped) model — the real
+    // persistence path, proving the serialized blob is sufficient.
+    let reloaded = SnapshotStore::open(dir)?.read_state(id)?;
+    b.set_state(&reloaded)?;
+
+    let mut dist = None;
+    for &q in question {
+        dist = Some(b.step(q, &greedy)?.logits);
+    }
+    let mut dist = dist.context("probe needs a non-empty --question")?;
+    let mut dists = Vec::with_capacity(answer.len());
+    for (i, &a) in answer.iter().enumerate() {
+        dists.push(inspector::softmax(&dist));
+        if i + 1 < answer.len() {
+            dist = b.step(a, &greedy)?.logits;
+        }
+    }
+    Ok(dists)
 }
 
 /// Continue generating `m` tokens, feeding `first_feed` first (the unfed,
@@ -343,6 +448,71 @@ fn main() -> Result<()> {
             });
             eprintln!("({} tokens, kv {} bytes) → {dir}", gen.len(), state.kv_blob.len());
             println!("text so far: {}{}", prompt, b.detokenize(&gen)?);
+        }
+
+        Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out } => {
+            anyhow::ensure!(answer_tokens >= 1, "--answer-tokens must be >= 1");
+            let doc = match &doc_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("read doc file {path}"))?,
+                None => doc,
+            };
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let doc_tok = b.tokenize(&doc)?;
+            let q_tok = b.tokenize(&question)?;
+            eprintln!(
+                "doc {} tokens, question {} tokens, scoring {answer_tokens} answer tokens",
+                doc_tok.len(),
+                q_tok.len()
+            );
+
+            // A — uninterrupted: read doc+question in one run, greedily answer.
+            let (answer, dists_a) = baseline_answer(&mut b, &doc_tok, &q_tok, answer_tokens)?;
+            // B — snapshot the post-doc state to disk, reload, ask the question,
+            // teacher-forced on A's answer so positions line up.
+            let dists_b = restored_answer_dists(&mut b, &doc_tok, &q_tok, &answer, &id, &dir)?;
+
+            // Per-position KL(A || B) + top-1 agreement + exact answer match.
+            let mut kls = Vec::with_capacity(answer.len());
+            let mut top1 = 0usize;
+            for (pa, pb) in dists_a.iter().zip(&dists_b) {
+                kls.push(inspector::kl_divergence(pa, pb)?);
+                if inspector::argmax(pa) == inspector::argmax(pb) {
+                    top1 += 1;
+                }
+            }
+            let n = kls.len();
+            let mean = kls.iter().sum::<f32>() / n as f32;
+            let max = kls.iter().cloned().fold(0.0f32, f32::max);
+            let b_answer: Vec<u32> =
+                dists_b.iter().map(|p| inspector::argmax(p) as u32).collect();
+            let exact = b_answer == answer;
+
+            let mut csv = String::from("position,kl_nats,top1_match\n");
+            for (i, kl) in kls.iter().enumerate() {
+                let m = (inspector::argmax(&dists_a[i]) == inspector::argmax(&dists_b[i])) as u8;
+                csv.push_str(&format!("{i},{kl},{m}\n"));
+            }
+            std::fs::write(&out, csv)?;
+
+            println!("\n=== Probe: full-KV fidelity anchor ===");
+            println!("answer (baseline) : {}", b.detokenize(&answer)?);
+            println!("answer (restored) : {}", b.detokenize(&b_answer)?);
+            println!("\nmean KL(A‖B) : {mean:.3e} nats");
+            println!("max  KL(A‖B) : {max:.3e} nats");
+            println!("top-1 match  : {top1}/{n}");
+            println!("exact answer : {}", if exact { "yes" } else { "no" });
+            println!("per-position KL → {out}");
+            if exact && max < 1e-3 {
+                println!(
+                    "\n✅ ANCHOR — restored-from-disk state reproduces the uninterrupted\n   run (KL≈0). Upper bound set: 100% fidelity at 100% bytes."
+                );
+            } else {
+                println!(
+                    "\n⚠️  Restored run drifted from the uninterrupted run (max KL {max:.3e},\n   exact={exact}). For the FULL-KV anchor this should not happen —\n   investigate before trusting any compression number."
+                );
+            }
         }
 
         Cmd::Resume { model, id, tokens, seed, dir } => {

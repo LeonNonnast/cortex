@@ -235,9 +235,10 @@ impl Backend for CandleBackend {
 
         let activations = self.collect_activations()?;
         let last = logits.i((0, 0))?.to_dtype(DType::F32)?;
+        let logits_vec = last.to_vec1::<f32>()?;
         let token = self.sample(&last, sampler)?;
         self.token_ids.push(token);
-        Ok(StepResult { token, activations })
+        Ok(StepResult { token, activations, logits: logits_vec })
     }
 
     fn step(&mut self, input_token: u32, sampler: &SamplerConfig) -> Result<StepResult> {
@@ -253,9 +254,10 @@ impl Backend for CandleBackend {
 
         let activations = self.collect_activations()?;
         let last = logits.i((0, 0))?.to_dtype(DType::F32)?;
+        let logits_vec = last.to_vec1::<f32>()?;
         let token = self.sample(&last, sampler)?;
         self.token_ids.push(token);
-        Ok(StepResult { token, activations })
+        Ok(StepResult { token, activations, logits: logits_vec })
     }
 
     fn get_state(&self) -> Result<RuntimeState> {
