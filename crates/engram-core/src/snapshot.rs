@@ -15,6 +15,7 @@ pub struct SnapshotNode {
     pub token_ids: Vec<u32>,
     pub position: usize,
     pub rng_seed: u64,
+    pub rng_draws: u64,
     /// Filename (relative to the store root) of the serialized KV-cache blob.
     pub kv_file: String,
     pub label: Option<String>,

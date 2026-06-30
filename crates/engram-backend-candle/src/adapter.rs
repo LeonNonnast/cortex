@@ -33,6 +33,9 @@ pub struct CandleBackend {
     rng: StdRng,
     /// Seed the sampler RNG was last initialized with (stored in snapshots).
     rng_seed: u64,
+    /// Number of RNG draws since seeding (one per stochastic sample). Lets a
+    /// restore fast-forward the RNG so temperature>0 resume is bit-exact.
+    rng_draws: u64,
 }
 
 impl CandleBackend {
@@ -44,7 +47,12 @@ impl CandleBackend {
             Device::Cuda(i) => CandleDevice::new_cuda(i)
                 .with_context(|| format!("init CUDA device {i} (CUDA toolkit installed?)"))?,
         };
-        let dtype = DType::F32;
+        // CPU: F32 (safe + deterministic). CUDA: BF16 (Qwen's native dtype;
+        // F32 weights would be ~6 GB and risk OOM on an 8 GB GPU).
+        let dtype = match device {
+            Device::Cpu => DType::F32,
+            Device::Cuda(_) => DType::BF16,
+        };
 
         let api = Api::new().context("create hf-hub api")?;
         let repo = api.model(model_id.to_string());
@@ -75,6 +83,7 @@ impl CandleBackend {
             token_ids: Vec::new(),
             rng: StdRng::seed_from_u64(0),
             rng_seed: 0,
+            rng_draws: 0,
         })
     }
 
@@ -160,8 +169,9 @@ impl CandleBackend {
                 *p /= newsum;
             }
         }
-        // inverse-CDF sample
+        // inverse-CDF sample (one RNG draw — tracked for exact restore)
         let r: f32 = self.rng.gen::<f32>();
+        self.rng_draws += 1;
         let mut acc = 0.0f32;
         for (i, p) in probs.iter().enumerate() {
             acc += *p;
@@ -217,6 +227,7 @@ impl Backend for CandleBackend {
         self.token_ids = tokens.to_vec();
         self.rng = StdRng::seed_from_u64(sampler.seed);
         self.rng_seed = sampler.seed;
+        self.rng_draws = 0;
 
         let input = Tensor::new(tokens, &self.device)?.unsqueeze(0)?; // [1, seq]
         let logits = self.model.forward(&input, 0)?; // [1, 1, vocab]
@@ -267,9 +278,8 @@ impl Backend for CandleBackend {
             schema_version: engram_core::SNAPSHOT_SCHEMA_VERSION,
             token_ids: self.token_ids.clone(),
             position: self.position,
-            // NB: only the seed is stored, not the live RNG state. Greedy resume
-            // is bit-exact; temperature>0 resume re-seeds and is NOT yet bit-exact.
             rng_seed: self.rng_seed,
+            rng_draws: self.rng_draws,
             kv_blob,
         })
     }
@@ -297,8 +307,14 @@ impl Backend for CandleBackend {
         self.model.import_kv(kvs);
         self.position = state.position;
         self.token_ids = state.token_ids.clone();
+        // Re-seed, then fast-forward the RNG to the exact draw count at snapshot
+        // time, so temperature>0 continuation is bit-exact (greedy draws nothing).
         self.rng = StdRng::seed_from_u64(state.rng_seed);
+        for _ in 0..state.rng_draws {
+            let _: f32 = self.rng.gen::<f32>();
+        }
         self.rng_seed = state.rng_seed;
+        self.rng_draws = state.rng_draws;
         Ok(())
     }
 }

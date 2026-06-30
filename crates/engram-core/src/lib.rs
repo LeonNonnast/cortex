@@ -22,4 +22,4 @@ pub use protocol::Event;
 pub use telemetry::{Bus, Observer};
 
 /// Snapshot serialization schema version. Bumped on breaking format changes.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;

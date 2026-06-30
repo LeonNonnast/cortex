@@ -17,3 +17,7 @@ safetensors = "0.8.0"
 # Sampling is implemented in-crate (argmax now, seeded temp/top_p for branching),
 # so we deliberately do NOT depend on the heavyweight candle-transformers crate.
 rand = "0.8"
+
+[features]
+# Opt-in GPU backend; requires the CUDA toolkit (nvcc) at build time.
+cuda = ["candle-core/cuda", "candle-nn/cuda"]

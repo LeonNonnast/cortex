@@ -89,6 +89,9 @@ pub struct RuntimeState {
     pub token_ids: Vec<u32>,
     pub position: usize,
     pub rng_seed: u64,
+    /// Number of RNG draws made since the seed — lets a restore fast-forward the
+    /// RNG to its exact state, so temperature>0 resume is bit-exact too.
+    pub rng_draws: u64,
     /// Backend-owned serialization of the KV-cache.
     pub kv_blob: Vec<u8>,
 }

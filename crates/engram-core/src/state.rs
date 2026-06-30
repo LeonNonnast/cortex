@@ -59,6 +59,7 @@ impl SnapshotStore {
             token_ids: state.token_ids.clone(),
             position: state.position,
             rng_seed: state.rng_seed,
+            rng_draws: state.rng_draws,
             kv_file,
             label,
         };
@@ -80,6 +81,7 @@ impl SnapshotStore {
             token_ids: node.token_ids.clone(),
             position: node.position,
             rng_seed: node.rng_seed,
+            rng_draws: node.rng_draws,
             kv_blob,
         })
     }
