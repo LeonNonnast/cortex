@@ -33,7 +33,10 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 ## Status
 
 - **Slice 0 ✅** — load model, deterministic generation, per-layer L2-norm export.
-- Slice 1 (snapshot/restore), Slice 2 (branching), Slice 3 (tap protocol + CLI) — next.
+- **Slice 1 ✅** — snapshot/restore; bit-exact resume (greedy **and** temperature>0).
+- **Slice 2 ✅** — branching: divergent continuations from one reused snapshot.
+- **CUDA ✅** — optional GPU backend (`--features cuda`, `--device cuda`).
+- Slice 3 (tap protocol + event-driven Flight Deck) — next.
 
 ## Quickstart
 
@@ -46,13 +49,28 @@ cargo build -p engram-cli
   --prompt "The capital of France is" \
   --tokens 8 --seed 42 --out out/norms.csv
 
-# Output: "...Paris. The capital of France is also"
-# out/norms.csv → L2 norm of the hidden state at each of the 29 captured layers.
+# Bit-exact snapshot/restore (Slice 1):
+./target/debug/engram verify-resume --tokens 10 --at 5 --temperature 0.8 --top-p 0.95
+
+# Branching — one snapshot, divergent continuations (Slice 2):
+./target/debug/engram verify-branch --root 5 --branch-tokens 12
+
+# Persist/continue on disk: snapshot → branch → tree
+./target/debug/engram snapshot --id root --tokens 5
+./target/debug/engram branch --parent-id root --branch-id alt --temperature 0.9 --tokens 8
+./target/debug/engram tree
 ```
 
-First run downloads ~3 GB (`Qwen/Qwen2.5-1.5B-Instruct`) into the HF cache. Weights load
-in F32 (CPU-safe); inference is dominated by weight load. Build optimizes dependencies even
-in dev (`[profile.dev.package."*"] opt-level = 3`) so CPU inference is usable.
+GPU (requires the CUDA toolkit; see SPEC §8):
+
+```bash
+cargo build -p engram-cli --features cuda
+LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64 ./target/debug/engram run --device cuda --tokens 8
+```
+
+First run downloads ~3 GB (`Qwen/Qwen2.5-1.5B-Instruct`) into the HF cache. CPU loads in F32,
+GPU in BF16. Build optimizes dependencies even in dev (`[profile.dev.package."*"] opt-level = 3`)
+so CPU inference is usable.
 
 ## Design choices
 
