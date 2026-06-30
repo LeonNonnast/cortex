@@ -16,7 +16,10 @@ pub mod snapshot;
 pub mod state;
 pub mod telemetry;
 
-pub use backend::{Backend, Device, LayerActivations, RuntimeState, SamplerConfig, StepResult};
+pub use backend::{
+    Backend, Compression, CompressionStats, Device, LayerActivations, RuntimeState, SamplerConfig,
+    StepResult,
+};
 pub use controller::{Controller, GenerateOutput};
 pub use protocol::Event;
 pub use telemetry::{Bus, Observer};

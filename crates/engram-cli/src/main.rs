@@ -10,7 +10,10 @@ use clap::{Parser, Subcommand};
 use engram_backend_candle::CandleBackend;
 use engram_core::backend::Device;
 use engram_core::state::SnapshotStore;
-use engram_core::{inspector, Backend, Bus, Controller, Event, Observer, SamplerConfig};
+use engram_core::{
+    inspector, Backend, Bus, Compression, CompressionStats, Controller, Event, Observer,
+    SamplerConfig,
+};
 
 #[derive(Parser)]
 #[command(name = "engram", about = "Latent-state snapshot runtime (Flight Deck CLI)")]
@@ -42,6 +45,23 @@ fn new_bus(style: &str) -> Bus {
         bus.subscribe(obs);
     }
     bus
+}
+
+/// Parse `--compress`: `none` | `int8` | `evict:K` (keep the last K KV tokens).
+fn parse_compression(s: &str) -> Result<Compression> {
+    match s {
+        "none" => Ok(Compression::None),
+        "int8" => Ok(Compression::Int8),
+        other => {
+            let keep = other
+                .strip_prefix("evict:")
+                .context("compress must be none | int8 | evict:K")?
+                .parse::<usize>()
+                .context("evict:K — K must be a positive integer")?;
+            anyhow::ensure!(keep >= 1, "evict:K — K must be >= 1");
+            Ok(Compression::EvictKeepLast(keep))
+        }
+    }
 }
 
 fn parse_device(s: &str) -> Result<Device> {
@@ -193,6 +213,10 @@ enum Cmd {
         dir: String,
         #[arg(long, default_value = "out/probe_kl.csv")]
         out: String,
+        /// KV compression applied between freeze and restore: `none` (anchor) |
+        /// `int8` | `evict:K` (keep the last K KV token positions).
+        #[arg(long, default_value = "none")]
+        compress: String,
     },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
@@ -313,15 +337,18 @@ fn restored_answer_dists(
     answer: &[u32],
     id: &str,
     dir: &str,
-) -> Result<Vec<Vec<f32>>> {
+    compression: Compression,
+) -> Result<(Vec<Vec<f32>>, CompressionStats)> {
     let greedy = SamplerConfig::greedy();
-    // Read only the document, then freeze the post-understanding state to disk…
+    // Read only the document, then freeze the post-understanding state…
     b.prefill(doc, &greedy)?;
     let state = b.get_state()?;
+    // …optionally compress it (the curve point)…
+    let (state, stats) = b.degrade_state(&state, compression)?;
+    // …persist to disk and reload into the (state-wiped) model — the real
+    // persistence path, proving the (possibly compressed) blob is sufficient.
     let mut store = SnapshotStore::open(dir)?;
     store.write_state(id, None, &state, None)?;
-    // …and reload it from disk into the (state-wiped) model — the real
-    // persistence path, proving the serialized blob is sufficient.
     let reloaded = SnapshotStore::open(dir)?.read_state(id)?;
     b.set_state(&reloaded)?;
 
@@ -337,7 +364,7 @@ fn restored_answer_dists(
             dist = b.step(a, &greedy)?.logits;
         }
     }
-    Ok(dists)
+    Ok((dists, stats))
 }
 
 /// Continue generating `m` tokens, feeding `first_feed` first (the unfed,
@@ -450,8 +477,9 @@ fn main() -> Result<()> {
             println!("text so far: {}{}", prompt, b.detokenize(&gen)?);
         }
 
-        Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out } => {
+        Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out, compress } => {
             anyhow::ensure!(answer_tokens >= 1, "--answer-tokens must be >= 1");
+            let compression = parse_compression(&compress)?;
             let doc = match &doc_file {
                 Some(path) => std::fs::read_to_string(path)
                     .with_context(|| format!("read doc file {path}"))?,
@@ -462,16 +490,18 @@ fn main() -> Result<()> {
             let doc_tok = b.tokenize(&doc)?;
             let q_tok = b.tokenize(&question)?;
             eprintln!(
-                "doc {} tokens, question {} tokens, scoring {answer_tokens} answer tokens",
+                "doc {} tokens, question {} tokens, scoring {answer_tokens} answer tokens (compress={compress})",
                 doc_tok.len(),
                 q_tok.len()
             );
 
             // A — uninterrupted: read doc+question in one run, greedily answer.
             let (answer, dists_a) = baseline_answer(&mut b, &doc_tok, &q_tok, answer_tokens)?;
-            // B — snapshot the post-doc state to disk, reload, ask the question,
-            // teacher-forced on A's answer so positions line up.
-            let dists_b = restored_answer_dists(&mut b, &doc_tok, &q_tok, &answer, &id, &dir)?;
+            // B — snapshot the post-doc state to disk (optionally compressed),
+            // reload, ask the question, teacher-forced on A's answer so the
+            // per-position distributions line up.
+            let (dists_b, stats) =
+                restored_answer_dists(&mut b, &doc_tok, &q_tok, &answer, &id, &dir, compression)?;
 
             // Per-position KL(A || B) + top-1 agreement + exact answer match.
             let mut kls = Vec::with_capacity(answer.len());
@@ -496,22 +526,39 @@ fn main() -> Result<()> {
             }
             std::fs::write(&out, csv)?;
 
-            println!("\n=== Probe: full-KV fidelity anchor ===");
+            let ratio = stats.effective_bytes as f64 / stats.full_bytes as f64;
+            let bpt_full = stats.full_bytes as f64 / doc_tok.len().max(1) as f64;
+            let bpt_eff = stats.effective_bytes as f64 / doc_tok.len().max(1) as f64;
+
+            println!("\n=== Probe: fidelity vs. compression (compress={compress}) ===");
             println!("answer (baseline) : {}", b.detokenize(&answer)?);
             println!("answer (restored) : {}", b.detokenize(&b_answer)?);
-            println!("\nmean KL(A‖B) : {mean:.3e} nats");
+            println!("\nKV bytes     : {} → {} ({:.1}% of full)", stats.full_bytes, stats.effective_bytes, ratio * 100.0);
+            println!("bytes/token  : {bpt_full:.0} → {bpt_eff:.0}  (kept {}/{} tokens)", stats.kept_tokens, doc_tok.len());
+            println!("mean KL(A‖B) : {mean:.3e} nats");
             println!("max  KL(A‖B) : {max:.3e} nats");
             println!("top-1 match  : {top1}/{n}");
             println!("exact answer : {}", if exact { "yes" } else { "no" });
             println!("per-position KL → {out}");
-            if exact && max < 1e-3 {
-                println!(
-                    "\n✅ ANCHOR — restored-from-disk state reproduces the uninterrupted\n   run (KL≈0). Upper bound set: 100% fidelity at 100% bytes."
-                );
-            } else {
-                println!(
-                    "\n⚠️  Restored run drifted from the uninterrupted run (max KL {max:.3e},\n   exact={exact}). For the FULL-KV anchor this should not happen —\n   investigate before trusting any compression number."
-                );
+
+            match compression {
+                Compression::None => {
+                    if exact && max < 1e-3 {
+                        println!(
+                            "\n✅ ANCHOR — restored-from-disk state reproduces the uninterrupted\n   run (KL≈0). Upper bound: 100% fidelity at {bpt_full:.0} bytes/token."
+                        );
+                    } else {
+                        println!(
+                            "\n⚠️  Restored run drifted (max KL {max:.3e}, exact={exact}). For the\n   FULL-KV anchor this should not happen — investigate before trusting\n   any compression number."
+                        );
+                    }
+                }
+                _ => {
+                    println!(
+                        "\n📈 CURVE POINT '{compress}' — {:.1}% of full bytes ({bpt_eff:.0} B/tok),\n   mean KL {mean:.3e}, top-1 {top1}/{n}, exact answer={exact}.\n   (KL>0 = fidelity lost to compression; compare against the anchor.)",
+                        ratio * 100.0
+                    );
+                }
             }
         }
 

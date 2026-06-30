@@ -101,6 +101,33 @@ pub struct RuntimeState {
     pub kv_blob: Vec<u8>,
 }
 
+/// A lossy transform applied to a snapshot's KV-cache to probe how much of the
+/// runtime state is actually needed to preserve understanding — the compression
+/// curve (SPEC §11). Applied between freeze and restore; fidelity is then the KL
+/// of the restored run against the uncompressed (full-KV) run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compression {
+    /// Keep the full f32 KV — the fidelity anchor (lossless).
+    None,
+    /// Symmetric per-tensor int8 quantization, dequantized on restore (the model
+    /// sees int8-precision KV). ~4× smaller in principle.
+    Int8,
+    /// Sliding-window eviction: keep only the most recent `keep` token positions
+    /// of the KV and drop the rest. Real byte savings ∝ keep / total.
+    EvictKeepLast(usize),
+}
+
+/// What a [`Compression`] cost and kept — the x-axis of the compression curve.
+#[derive(Clone, Copy, Debug)]
+pub struct CompressionStats {
+    /// Bytes of the full, uncompressed (f32) KV blob.
+    pub full_bytes: usize,
+    /// Honest storage cost of the chosen representation.
+    pub effective_bytes: usize,
+    /// Token positions retained in the KV after compression.
+    pub kept_tokens: usize,
+}
+
 /// A loaded inference engine that engram-core drives.
 pub trait Backend {
     fn model_id(&self) -> &str;
