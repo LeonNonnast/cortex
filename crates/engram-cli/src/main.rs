@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use engram_backend_candle::CandleBackend;
 use engram_core::backend::Device;
 use engram_core::state::SnapshotStore;
-use engram_core::{inspector, Backend, Controller, Event, Observer, SamplerConfig};
+use engram_core::{inspector, Backend, Bus, Controller, Event, Observer, SamplerConfig};
 
 #[derive(Parser)]
 #[command(name = "engram", about = "Latent-state snapshot runtime (Flight Deck CLI)")]
@@ -19,8 +19,29 @@ struct Cli {
     /// CUDA requires building with `--features cuda`.
     #[arg(long, global = true, default_value = "cpu")]
     device: String,
+    /// How the Flight Deck renders the engram event stream: pretty | json | off.
+    #[arg(long, global = true, default_value = "pretty")]
+    events: String,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Build the Flight Deck observer selected by `--events`. The CLI only ever
+/// consumes the typed [`Event`] protocol through this — never core internals.
+fn make_observer(style: &str) -> Option<Box<dyn Observer>> {
+    match style {
+        "off" => None,
+        "json" => Some(Box::new(JsonObserver)),
+        _ => Some(Box::new(PrettyObserver)),
+    }
+}
+
+fn new_bus(style: &str) -> Bus {
+    let mut bus = Bus::new();
+    if let Some(obs) = make_observer(style) {
+        bus.subscribe(obs);
+    }
+    bus
 }
 
 fn parse_device(s: &str) -> Result<Device> {
@@ -117,6 +138,19 @@ enum Cmd {
         #[arg(long, default_value = "data/snapshots")]
         dir: String,
     },
+    /// Cosine-diff two snapshots' per-layer latent state (Viz roadmap #2).
+    Diff {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long)]
+        a: String,
+        #[arg(long)]
+        b: String,
+        #[arg(long, default_value = "data/snapshots")]
+        dir: String,
+        #[arg(long, default_value = "out/diff.csv")]
+        out: String,
+    },
     /// Generate K tokens and freeze the runtime state to disk under an id.
     Snapshot {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -147,10 +181,10 @@ enum Cmd {
     },
 }
 
-/// A Flight Deck that simply prints the engram event stream.
-struct CliObserver;
+/// Human-readable Flight Deck: renders the event stream as text.
+struct PrettyObserver;
 
-impl Observer for CliObserver {
+impl Observer for PrettyObserver {
     fn on_event(&mut self, event: &Event) {
         match event {
             Event::ModelLoaded { model_id, device, num_layers } => {
@@ -159,8 +193,28 @@ impl Observer for CliObserver {
             Event::TokenGenerated { position, token, text } => {
                 println!("[tok @{position}] id={token} {text:?}");
             }
-            _ => {}
+            Event::ActivationCaptured { position, l2_per_layer } => {
+                let n = l2_per_layer.len();
+                let last = l2_per_layer.last().copied().unwrap_or_default();
+                println!("[act @{position}] {n} layers, final-layer L2={last:.2}");
+            }
+            Event::SnapshotCreated { id, parent_id, position } => {
+                let p = parent_id.as_deref().unwrap_or("∅");
+                println!("[snapshot] id={id} parent={p} position={position}");
+            }
+            Event::BranchCreated { id, parent_id } => {
+                println!("[branch] id={id} from={parent_id}");
+            }
         }
+    }
+}
+
+/// Machine-readable Flight Deck: one JSON record per event (the raw protocol).
+struct JsonObserver;
+
+impl Observer for JsonObserver {
+    fn on_event(&mut self, event: &Event) {
+        println!("{}", event.to_json_line());
     }
 }
 
@@ -202,12 +256,15 @@ fn continue_from(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let device = parse_device(&cli.device)?;
+    let style = cli.events;
     match cli.cmd {
         Cmd::Run { model, prompt, tokens, temperature, top_p, seed, out } => {
             eprintln!("Loading {model} (first run downloads ~3 GB) …");
             let backend = CandleBackend::load(&model, device)?;
             let mut ctrl = Controller::new(backend);
-            ctrl.bus.subscribe(Box::new(CliObserver));
+            if let Some(obs) = make_observer(&style) {
+                ctrl.bus.subscribe(obs);
+            }
             ctrl.announce();
 
             let sampler = SamplerConfig { temperature, top_p, seed };
@@ -278,13 +335,13 @@ fn main() -> Result<()> {
 
             let mut store = SnapshotStore::open(&dir)?;
             let node = store.write_state(&id, None, &state, Some(prompt.clone()))?;
-            println!(
-                "Snapshot '{}' saved to {dir} — {} tokens, position {}, kv {} bytes",
-                node.id,
-                gen.len(),
-                node.position,
-                state.kv_blob.len()
-            );
+            let mut bus = new_bus(&style);
+            bus.emit(Event::SnapshotCreated {
+                id: node.id.clone(),
+                parent_id: node.parent_id.clone(),
+                position: node.position,
+            });
+            eprintln!("({} tokens, kv {} bytes) → {dir}", gen.len(), state.kv_blob.len());
             println!("text so far: {}{}", prompt, b.detokenize(&gen)?);
         }
 
@@ -359,13 +416,9 @@ fn main() -> Result<()> {
             let cont = continue_from(&mut bk, feed, tokens, &sampler)?;
             let child = bk.get_state()?;
             let node = store.write_state(&branch_id, Some(parent_id.clone()), &child, None)?;
-            println!(
-                "Branch '{}' (child of '{}') — +{} tokens, position {}",
-                node.id,
-                parent_id,
-                cont.len(),
-                node.position
-            );
+            let mut bus = new_bus(&style);
+            bus.emit(Event::BranchCreated { id: node.id.clone(), parent_id: parent_id.clone() });
+            eprintln!("(+{} tokens, position {})", cont.len(), node.position);
             println!("continuation: {}", bk.detokenize(&cont)?);
         }
 
@@ -379,6 +432,37 @@ fn main() -> Result<()> {
                     print_node(&store.tree, root, 0);
                 }
             }
+        }
+
+        Cmd::Diff { model, a, b, dir, out } => {
+            eprintln!("Loading {model} …");
+            let mut bk = CandleBackend::load(&model, device)?;
+            let store = SnapshotStore::open(&dir)?;
+            let greedy = SamplerConfig { temperature: 0.0, top_p: None, seed: 0 };
+
+            // Restore each snapshot and run one forward of its last token to
+            // capture that position's per-layer hidden state.
+            let st_a = store.read_state(&a)?;
+            bk.set_state(&st_a)?;
+            let feed_a = *bk.token_ids().last().context("snapshot a has no tokens")?;
+            let act_a = bk.step(feed_a, &greedy)?.activations;
+
+            let st_b = store.read_state(&b)?;
+            bk.set_state(&st_b)?;
+            let feed_b = *bk.token_ids().last().context("snapshot b has no tokens")?;
+            let act_b = bk.step(feed_b, &greedy)?.activations;
+
+            let cos = inspector::cosine_diff(&act_a, &act_b)?;
+            let mut csv = String::from("layer,cosine\n");
+            for (i, c) in cos.iter().enumerate() {
+                csv.push_str(&format!("{i},{c}\n"));
+            }
+            std::fs::write(&out, csv)?;
+            let mean = cos.iter().sum::<f32>() / cos.len() as f32;
+            println!(
+                "Per-layer cosine '{a}' vs '{b}' → {out} ({} layers, mean {mean:.4})",
+                cos.len()
+            );
         }
     }
     Ok(())
