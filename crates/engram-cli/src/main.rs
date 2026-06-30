@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::time::{Duration, Instant};
 use engram_backend_candle::CandleBackend;
 use engram_core::backend::Device;
 use engram_core::state::SnapshotStore;
@@ -266,6 +267,23 @@ enum Cmd {
         /// layers. Probes *where* in the stack the state tolerates loss.
         #[arg(long, default_value = "")]
         layers: String,
+    },
+    /// Compute-axis benchmark: branching from one snapshot vs. re-prefilling the
+    /// document N times (the text baseline). Measures unit costs in one process
+    /// (model load excluded) and tabulates wall-clock + speedup over N.
+    Bench {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long, default_value = "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.")]
+        doc: String,
+        #[arg(long)]
+        doc_file: Option<String>,
+        /// Tokens generated per branch / per re-prefill.
+        #[arg(long, default_value_t = 16)]
+        gen: usize,
+        /// Timing repetitions to average each unit cost over.
+        #[arg(long, default_value_t = 5)]
+        reps: usize,
     },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
@@ -642,6 +660,80 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+
+        Cmd::Bench { model, doc, doc_file, gen, reps } => {
+            anyhow::ensure!(gen >= 1 && reps >= 1, "--gen and --reps must be >= 1");
+            let doc = match &doc_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("read doc file {path}"))?,
+                None => doc,
+            };
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let doc_tok = b.tokenize(&doc)?;
+            let greedy = SamplerConfig::greedy();
+
+            let avg = |total: Duration| total.as_secs_f64() * 1000.0 / reps as f64;
+
+            // Warm-up (first forward primes allocations/caches; not timed).
+            b.prefill(&doc_tok, &greedy)?;
+
+            // T_prefill — forward the whole document (the amortizable cost).
+            let mut t = Duration::ZERO;
+            for _ in 0..reps {
+                let s = Instant::now();
+                b.prefill(&doc_tok, &greedy)?;
+                t += s.elapsed();
+            }
+            let t_prefill = avg(t);
+
+            // Freeze once, then measure restore (set_state) cost.
+            b.prefill(&doc_tok, &greedy)?;
+            let state = b.get_state()?;
+            let mut t = Duration::ZERO;
+            for _ in 0..reps {
+                let s = Instant::now();
+                b.set_state(&state)?;
+                t += s.elapsed();
+            }
+            let t_restore = avg(t);
+
+            // T_gen — generate `gen` tokens after the context is established
+            // (identical work in both strategies).
+            let mut t = Duration::ZERO;
+            for _ in 0..reps {
+                b.set_state(&state)?;
+                let feed = *b.token_ids().last().context("no tokens after restore")?;
+                let s = Instant::now();
+                continue_from(&mut b, feed, gen, &greedy)?;
+                t += s.elapsed();
+            }
+            let t_gen = avg(t);
+
+            println!("\n=== Compute axis: branch vs. text re-prefill ===");
+            println!("doc {} tokens, {gen} gen tokens/branch, {reps} reps", doc_tok.len());
+            println!("\nunit costs (ms):");
+            println!("  prefill(doc) : {t_prefill:8.1}   (paid once when branching, every time for text)");
+            println!("  restore KV   : {t_restore:8.1}   (the branch shortcut)");
+            println!("  generate {gen:<3} : {t_gen:8.1}   (shared by both)", );
+
+            // Exact totals: each iteration is uniform-cost.
+            //   branch(N) = prefill + N·(restore + gen)
+            //   text(N)   =           N·(prefill + gen)
+            println!("\n   N | branch(ms) | text(ms) | speedup");
+            println!("  ---+------------+----------+--------");
+            for n in [1usize, 2, 4, 8, 16, 32, 64] {
+                let branch = t_prefill + n as f64 * (t_restore + t_gen);
+                let text = n as f64 * (t_prefill + t_gen);
+                println!("  {n:>3}| {branch:>10.1} | {text:>8.1} | {:>5.2}×", text / branch);
+            }
+            let asymptote = (t_prefill + t_gen) / (t_restore + t_gen);
+            println!(
+                "\nN→∞ speedup → {asymptote:.2}×  (= (prefill+gen)/(restore+gen)).\n\
+                 Branching amortizes the doc prefill; text pays it every time. The win\n\
+                 grows with the prefill:gen ratio — long context, short continuations win most."
+            );
         }
 
         Cmd::Resume { model, id, tokens, seed, dir } => {
