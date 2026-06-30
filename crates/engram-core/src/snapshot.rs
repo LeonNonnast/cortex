@@ -35,6 +35,14 @@ impl SnapshotTree {
         self.nodes.push(node);
     }
 
+    /// Insert `node`, replacing any existing node with the same id. Without
+    /// this, re-snapshotting under an existing id leaves a stale duplicate
+    /// whose metadata `get`/lookup would return ahead of the fresh node.
+    pub fn upsert(&mut self, node: SnapshotNode) {
+        self.nodes.retain(|n| n.id != node.id);
+        self.nodes.push(node);
+    }
+
     pub fn get(&self, id: &str) -> Option<&SnapshotNode> {
         self.nodes.iter().find(|n| n.id == id)
     }

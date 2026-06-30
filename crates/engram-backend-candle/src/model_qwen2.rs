@@ -217,6 +217,14 @@ impl Attention {
     fn clear_kv_cache(&mut self) {
         self.kv_cache = None
     }
+
+    fn kv_cache(&self) -> Option<&(Tensor, Tensor)> {
+        self.kv_cache.as_ref()
+    }
+
+    fn set_kv_cache(&mut self, kv: Option<(Tensor, Tensor)>) {
+        self.kv_cache = kv;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +271,14 @@ impl DecoderLayer {
 
     fn clear_kv_cache(&mut self) {
         self.self_attn.clear_kv_cache()
+    }
+
+    fn kv_cache(&self) -> Option<&(Tensor, Tensor)> {
+        self.self_attn.kv_cache()
+    }
+
+    fn set_kv_cache(&mut self, kv: Option<(Tensor, Tensor)>) {
+        self.self_attn.set_kv_cache(kv)
     }
 }
 
@@ -361,6 +377,33 @@ impl Model {
             layer.clear_kv_cache()
         }
     }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Export each decoder layer's KV-cache `(k, v)` for snapshotting.
+    pub fn export_kv(&self) -> Vec<Option<(Tensor, Tensor)>> {
+        self.layers
+            .iter()
+            .map(|l| l.kv_cache().map(|(k, v)| (k.clone(), v.clone())))
+            .collect()
+    }
+
+    /// Restore each decoder layer's KV-cache. `kvs.len()` must equal the layer
+    /// count — otherwise `zip` would silently leave trailing layers stale.
+    pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {
+        assert_eq!(
+            kvs.len(),
+            self.layers.len(),
+            "import_kv: kv count {} != layer count {}",
+            kvs.len(),
+            self.layers.len()
+        );
+        for (layer, kv) in self.layers.iter_mut().zip(kvs) {
+            layer.set_kv_cache(kv);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -399,5 +442,13 @@ impl ModelForCausalLM {
 
     pub fn clear_kv_cache(&mut self) {
         self.base_model.clear_kv_cache()
+    }
+
+    pub fn export_kv(&self) -> Vec<Option<(Tensor, Tensor)>> {
+        self.base_model.export_kv()
+    }
+
+    pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {
+        self.base_model.import_kv(kvs)
     }
 }

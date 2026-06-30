@@ -31,6 +31,8 @@ pub struct CandleBackend {
     /// Full token history (prompt + generated). Read back when snapshotting.
     token_ids: Vec<u32>,
     rng: StdRng,
+    /// Seed the sampler RNG was last initialized with (stored in snapshots).
+    rng_seed: u64,
 }
 
 impl CandleBackend {
@@ -72,6 +74,7 @@ impl CandleBackend {
             position: 0,
             token_ids: Vec::new(),
             rng: StdRng::seed_from_u64(0),
+            rng_seed: 0,
         })
     }
 
@@ -203,10 +206,17 @@ impl Backend for CandleBackend {
         if tokens.is_empty() {
             return Err(anyhow!("prefill requires at least one prompt token"));
         }
+        anyhow::ensure!(
+            tokens.len() <= self.cfg.max_position_embeddings,
+            "prompt length {} exceeds model max_position_embeddings {}",
+            tokens.len(),
+            self.cfg.max_position_embeddings
+        );
         self.model.clear_kv_cache();
         self.position = 0;
         self.token_ids = tokens.to_vec();
         self.rng = StdRng::seed_from_u64(sampler.seed);
+        self.rng_seed = sampler.seed;
 
         let input = Tensor::new(tokens, &self.device)?.unsqueeze(0)?; // [1, seq]
         let logits = self.model.forward(&input, 0)?; // [1, 1, vocab]
@@ -220,6 +230,12 @@ impl Backend for CandleBackend {
     }
 
     fn step(&mut self, input_token: u32, sampler: &SamplerConfig) -> Result<StepResult> {
+        anyhow::ensure!(
+            self.position < self.cfg.max_position_embeddings,
+            "context length {} reached model max_position_embeddings {}",
+            self.position,
+            self.cfg.max_position_embeddings
+        );
         let input = Tensor::new(&[input_token], &self.device)?.unsqueeze(0)?; // [1, 1]
         let logits = self.model.forward(&input, self.position)?;
         self.position += 1;
@@ -232,10 +248,57 @@ impl Backend for CandleBackend {
     }
 
     fn get_state(&self) -> Result<RuntimeState> {
-        bail!("Snapshot (get_state) wird in Slice 1 implementiert")
+        use std::collections::HashMap;
+        let kvs = self.model.export_kv();
+        let mut map: HashMap<String, Tensor> = HashMap::new();
+        for (i, kv) in kvs.iter().enumerate() {
+            if let Some((k, v)) = kv {
+                // contiguous() so the safetensors serializer sees a dense layout.
+                map.insert(format!("{i}.k"), k.contiguous()?);
+                map.insert(format!("{i}.v"), v.contiguous()?);
+            }
+        }
+        if map.is_empty() {
+            bail!("no KV-cache to snapshot — generate at least one token first");
+        }
+        let kv_blob = safetensors::tensor::serialize(&map, None)
+            .map_err(|e| anyhow!("serialize kv-cache: {e}"))?;
+        Ok(RuntimeState {
+            schema_version: engram_core::SNAPSHOT_SCHEMA_VERSION,
+            token_ids: self.token_ids.clone(),
+            position: self.position,
+            // NB: only the seed is stored, not the live RNG state. Greedy resume
+            // is bit-exact; temperature>0 resume re-seeds and is NOT yet bit-exact.
+            rng_seed: self.rng_seed,
+            kv_blob,
+        })
     }
 
-    fn set_state(&mut self, _state: &RuntimeState) -> Result<()> {
-        bail!("Restore (set_state) wird in Slice 1 implementiert")
+    fn set_state(&mut self, state: &RuntimeState) -> Result<()> {
+        use std::collections::HashMap;
+        if state.schema_version != engram_core::SNAPSHOT_SCHEMA_VERSION {
+            bail!(
+                "snapshot schema {} != supported {}",
+                state.schema_version,
+                engram_core::SNAPSHOT_SCHEMA_VERSION
+            );
+        }
+        let map: HashMap<String, Tensor> =
+            candle_core::safetensors::load_buffer(&state.kv_blob, &self.device)?;
+        let n = self.cfg.num_hidden_layers;
+        let mut kvs: Vec<Option<(Tensor, Tensor)>> = Vec::with_capacity(n);
+        for i in 0..n {
+            match (map.get(&format!("{i}.k")), map.get(&format!("{i}.v"))) {
+                (Some(k), Some(v)) => kvs.push(Some((k.clone(), v.clone()))),
+                (None, None) => kvs.push(None),
+                _ => bail!("snapshot KV for layer {i} is half-present (k/v mismatch)"),
+            }
+        }
+        self.model.import_kv(kvs);
+        self.position = state.position;
+        self.token_ids = state.token_ids.clone();
+        self.rng = StdRng::seed_from_u64(state.rng_seed);
+        self.rng_seed = state.rng_seed;
+        Ok(())
     }
 }

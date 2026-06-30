@@ -62,7 +62,7 @@ impl SnapshotStore {
             kv_file,
             label,
         };
-        self.tree.add(node.clone());
+        self.tree.upsert(node.clone());
         self.save_tree()?;
         Ok(node)
     }
