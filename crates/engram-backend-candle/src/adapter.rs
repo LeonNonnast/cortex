@@ -209,8 +209,8 @@ impl CandleBackend {
         let orig_seq = map.get("0.k").map(|t| t.dims()[2]).unwrap_or(0);
 
         let mut out: HashMap<String, Tensor> = HashMap::new();
-        let mut int8_elems = 0usize;
-        let mut int8_scales = 0usize;
+        let mut quant_elems = 0usize;
+        let mut quant_scales = 0usize;
         let n = self.cfg.num_hidden_layers;
         for i in 0..n {
             for which in ["k", "v"] {
@@ -218,24 +218,36 @@ impl CandleBackend {
                 let Some(t) = map.get(&key) else { continue };
                 let nt = match c {
                     Compression::None => t.clone(),
-                    Compression::Int8 => {
-                        // Symmetric per-tensor int8: q = round(x/scale), scale = max|x|/127.
+                    Compression::Int8 | Compression::Int4 => {
+                        // Symmetric per-tensor quant: q = round(x/scale), scale = max|x|/levels.
+                        let levels = if c == Compression::Int4 { 7.0f32 } else { 127.0 };
                         let shape = t.dims().to_vec();
                         let flat = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
                         let maxabs = flat.iter().fold(0f32, |m, &x| m.max(x.abs()));
-                        let scale = if maxabs > 0.0 { maxabs / 127.0 } else { 1.0 };
+                        let scale = if maxabs > 0.0 { maxabs / levels } else { 1.0 };
                         let deq: Vec<f32> = flat
                             .iter()
-                            .map(|&x| ((x / scale).round().clamp(-127.0, 127.0)) * scale)
+                            .map(|&x| ((x / scale).round().clamp(-levels, levels)) * scale)
                             .collect();
-                        int8_elems += flat.len();
-                        int8_scales += 1;
+                        quant_elems += flat.len();
+                        quant_scales += 1;
                         Tensor::from_vec(deq, shape, &self.device)?.to_dtype(t.dtype())?
                     }
-                    Compression::EvictKeepLast(keep) => {
+                    Compression::Evict { keep, sink } => {
                         let seq = t.dims()[2];
-                        let k = keep.min(seq);
-                        t.narrow(2, seq - k, k)?
+                        let kept = keep.min(seq);
+                        if kept >= seq {
+                            t.clone()
+                        } else if sink == 0 {
+                            t.narrow(2, seq - kept, kept)?
+                        } else {
+                            // First `s` sink tokens + last `recent` tokens (recent >= 1).
+                            let s = sink.min(kept - 1);
+                            let recent = kept - s;
+                            let head = t.narrow(2, 0, s)?;
+                            let tail = t.narrow(2, seq - recent, recent)?;
+                            Tensor::cat(&[&head, &tail], 2)?
+                        }
                     }
                 };
                 out.insert(key, nt.contiguous()?);
@@ -246,16 +258,17 @@ impl CandleBackend {
         }
 
         let kept_tokens = match c {
-            Compression::EvictKeepLast(keep) => keep.min(orig_seq),
+            Compression::Evict { keep, .. } => keep.min(orig_seq),
             _ => orig_seq,
         };
         let effective_bytes = match c {
             Compression::None => full_bytes,
-            // int8 payload + one f32 scale per tensor.
-            Compression::Int8 => int8_elems + int8_scales * 4,
+            // int8 = 1 byte/elem, int4 = 0.5 byte/elem, + one f32 scale per tensor.
+            Compression::Int8 => quant_elems + quant_scales * 4,
+            Compression::Int4 => quant_elems / 2 + quant_scales * 4,
             // blob scales linearly with retained positions.
-            Compression::EvictKeepLast(_) if orig_seq > 0 => full_bytes * kept_tokens / orig_seq,
-            Compression::EvictKeepLast(_) => full_bytes,
+            Compression::Evict { .. } if orig_seq > 0 => full_bytes * kept_tokens / orig_seq,
+            Compression::Evict { .. } => full_bytes,
         };
 
         let kv_blob = safetensors::tensor::serialize(&out, None)

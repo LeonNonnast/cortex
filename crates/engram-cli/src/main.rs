@@ -47,19 +47,31 @@ fn new_bus(style: &str) -> Bus {
     bus
 }
 
-/// Parse `--compress`: `none` | `int8` | `evict:K` (keep the last K KV tokens).
+/// Parse `--compress`: `none` | `int8` | `int4` | `evict:K[:S]` (keep K KV
+/// tokens: the first S "attention sink" tokens + the most recent K−S; S
+/// defaults to 0 = pure recency / sliding window).
 fn parse_compression(s: &str) -> Result<Compression> {
     match s {
         "none" => Ok(Compression::None),
         "int8" => Ok(Compression::Int8),
+        "int4" => Ok(Compression::Int4),
         other => {
-            let keep = other
+            let rest = other
                 .strip_prefix("evict:")
-                .context("compress must be none | int8 | evict:K")?
+                .context("compress must be none | int8 | int4 | evict:K[:S]")?;
+            let mut parts = rest.split(':');
+            let keep = parts
+                .next()
+                .unwrap_or("")
                 .parse::<usize>()
                 .context("evict:K — K must be a positive integer")?;
+            let sink = match parts.next() {
+                Some(s) => s.parse::<usize>().context("evict:K:S — S must be an integer")?,
+                None => 0,
+            };
             anyhow::ensure!(keep >= 1, "evict:K — K must be >= 1");
-            Ok(Compression::EvictKeepLast(keep))
+            anyhow::ensure!(sink < keep, "evict:K:S — S must be < K (need room for >=1 recent token)");
+            Ok(Compression::Evict { keep, sink })
         }
     }
 }
@@ -213,8 +225,8 @@ enum Cmd {
         dir: String,
         #[arg(long, default_value = "out/probe_kl.csv")]
         out: String,
-        /// KV compression applied between freeze and restore: `none` (anchor) |
-        /// `int8` | `evict:K` (keep the last K KV token positions).
+        /// KV compression between freeze and restore: `none` (anchor) | `int8` |
+        /// `int4` | `evict:K[:S]` (keep K KV tokens: first S sink + last K−S).
         #[arg(long, default_value = "none")]
         compress: String,
     },

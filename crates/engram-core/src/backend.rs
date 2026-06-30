@@ -112,9 +112,12 @@ pub enum Compression {
     /// Symmetric per-tensor int8 quantization, dequantized on restore (the model
     /// sees int8-precision KV). ~4× smaller in principle.
     Int8,
-    /// Sliding-window eviction: keep only the most recent `keep` token positions
-    /// of the KV and drop the rest. Real byte savings ∝ keep / total.
-    EvictKeepLast(usize),
+    /// Symmetric per-tensor int4 quantization (levels −7..7). ~8× smaller.
+    Int4,
+    /// Token eviction: keep `keep` KV positions total — the first `sink` of them
+    /// (StreamingLLM "attention sink" tokens) plus the most recent `keep - sink`.
+    /// `sink = 0` is pure recency (sliding window). Byte savings ∝ keep / total.
+    Evict { keep: usize, sink: usize },
 }
 
 /// What a [`Compression`] cost and kept — the x-axis of the compression curve.
