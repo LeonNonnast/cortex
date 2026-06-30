@@ -1,0 +1,15 @@
+[package]
+name = "engram-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "engram"
+path = "src/main.rs"
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+engram-backend-candle = { path = "../engram-backend-candle" }
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }

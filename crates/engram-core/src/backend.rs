@@ -1,0 +1,118 @@
+//! The `Backend` trait: the seam between engram-core and an inference engine.
+//!
+//! Everything that crosses this boundary is engine-neutral and (where it needs
+//! to be persisted) `serde`-serializable. The candle adapter converts its
+//! `Tensor`s to/from these plain types.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// Where inference runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Device {
+    Cpu,
+    Cuda(usize),
+}
+
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Device::Cpu => write!(f, "cpu"),
+            Device::Cuda(i) => write!(f, "cuda:{i}"),
+        }
+    }
+}
+
+/// Sampling configuration for a continuation request.
+///
+/// NB: a `SamplerConfig` is **not** part of a snapshot — it parameterizes a
+/// branch. The same frozen state can be continued under different samplers,
+/// which is exactly what enables what-if branching (SPEC.md §3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SamplerConfig {
+    /// `0.0` => greedy (argmax), fully deterministic.
+    pub temperature: f64,
+    pub top_p: Option<f64>,
+    /// Seed for the sampler RNG (only relevant when `temperature > 0`).
+    pub seed: u64,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self { temperature: 0.0, top_p: None, seed: 42 }
+    }
+}
+
+impl SamplerConfig {
+    pub fn greedy() -> Self {
+        Self::default()
+    }
+    pub fn is_greedy(&self) -> bool {
+        self.temperature == 0.0
+    }
+}
+
+/// Per-layer hidden-state activations captured at one generation step.
+///
+/// Backend-agnostic on purpose: plain `f32` vectors so engram-core needs no
+/// tensor library. Index 0 is the embedding output; subsequent entries are the
+/// output of each decoder layer, for the *current* token position.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerActivations {
+    pub per_layer: Vec<Vec<f32>>,
+    pub hidden_size: usize,
+}
+
+impl LayerActivations {
+    pub fn num_layers(&self) -> usize {
+        self.per_layer.len()
+    }
+}
+
+/// Result of advancing generation by one token.
+#[derive(Clone, Debug)]
+pub struct StepResult {
+    /// The token the backend sampled at this step.
+    pub token: u32,
+    /// Hidden states per layer at the position that produced `token`.
+    pub activations: LayerActivations,
+}
+
+/// The serializable payload of a snapshot.
+///
+/// `kv_blob` is opaque to the core — the backend owns its (de)serialization
+/// (e.g. safetensors). Metadata is engine-neutral so the branch tree and CLI
+/// can reason about a snapshot without loading the heavy KV bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeState {
+    pub schema_version: u32,
+    pub token_ids: Vec<u32>,
+    pub position: usize,
+    pub rng_seed: u64,
+    /// Backend-owned serialization of the KV-cache.
+    pub kv_blob: Vec<u8>,
+}
+
+/// A loaded inference engine that engram-core drives.
+pub trait Backend {
+    fn model_id(&self) -> &str;
+    fn device(&self) -> Device;
+    /// Number of captured activation layers (embedding + decoder layers).
+    fn num_layers(&self) -> usize;
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>>;
+    fn detokenize(&self, tokens: &[u32]) -> Result<String>;
+
+    /// Run the full prompt forward and sample the first continuation token.
+    fn prefill(&mut self, tokens: &[u32], sampler: &SamplerConfig) -> Result<StepResult>;
+
+    /// Feed `input_token` (the previously sampled token) and sample the next one.
+    fn step(&mut self, input_token: u32, sampler: &SamplerConfig) -> Result<StepResult>;
+
+    /// Freeze the current runtime state (KV-cache + position + tokens + rng).
+    /// Implemented in Slice 1.
+    fn get_state(&self) -> Result<RuntimeState>;
+
+    /// Restore a previously frozen state. Implemented in Slice 1.
+    fn set_state(&mut self, state: &RuntimeState) -> Result<()>;
+}

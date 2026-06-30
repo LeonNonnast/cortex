@@ -1,0 +1,241 @@
+//! `CandleBackend` — implements `engram_core::Backend` on top of the vendored,
+//! instrumented Qwen2 model (CPU first; CUDA when the toolkit is installed).
+//!
+//! Sampling is implemented here (greedy argmax + seeded temperature/top-p) so we
+//! never pull in candle-transformers. Snapshot (get/set_state) lands in Slice 1.
+
+use crate::model_qwen2::{Config, ModelForCausalLM};
+use anyhow::{anyhow, bail, Context, Result};
+use candle_core::{DType, Device as CandleDevice, IndexOp, Tensor, D};
+use candle_nn::VarBuilder;
+use engram_core::backend::{
+    Backend, Device, LayerActivations, RuntimeState, SamplerConfig, StepResult,
+};
+use hf_hub::api::sync::Api;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::path::PathBuf;
+use tokenizers::Tokenizer;
+
+pub struct CandleBackend {
+    model_id: String,
+    device: CandleDevice,
+    eng_device: Device,
+    cfg: Config,
+    model: ModelForCausalLM,
+    tokenizer: Tokenizer,
+    /// Number of captured activation layers = embedding + decoder layers.
+    num_layers: usize,
+    /// Tokens already committed to the KV-cache (= seqlen_offset for the next step).
+    position: usize,
+    /// Full token history (prompt + generated). Read back when snapshotting.
+    token_ids: Vec<u32>,
+    rng: StdRng,
+}
+
+impl CandleBackend {
+    /// Download (or use cached) weights/tokenizer/config from the HF hub and
+    /// build the model on `device`. MVP loads in F32 (safe on CPU).
+    pub fn load(model_id: &str, device: Device) -> Result<Self> {
+        let cdevice = match device {
+            Device::Cpu => CandleDevice::Cpu,
+            Device::Cuda(i) => CandleDevice::new_cuda(i)
+                .with_context(|| format!("init CUDA device {i} (CUDA toolkit installed?)"))?,
+        };
+        let dtype = DType::F32;
+
+        let api = Api::new().context("create hf-hub api")?;
+        let repo = api.model(model_id.to_string());
+
+        let config_path = repo.get("config.json").context("fetch config.json")?;
+        let tokenizer_path = repo.get("tokenizer.json").context("fetch tokenizer.json")?;
+        let weight_paths = Self::resolve_weight_files(&repo)?;
+
+        let cfg: Config = serde_json::from_slice(&std::fs::read(&config_path)?)
+            .context("parse config.json into qwen2::Config")?;
+        let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
+
+        // SAFETY: mmap of on-disk safetensors; inherited unsafe from memmap2.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&weight_paths, dtype, &cdevice)? };
+        let model = ModelForCausalLM::new(&cfg, vb).context("build Qwen2 model from weights")?;
+
+        let num_layers = cfg.num_hidden_layers + 1; // embeddings + decoder layers
+
+        Ok(Self {
+            model_id: model_id.to_string(),
+            device: cdevice,
+            eng_device: device,
+            cfg,
+            model,
+            tokenizer,
+            num_layers,
+            position: 0,
+            token_ids: Vec::new(),
+            rng: StdRng::seed_from_u64(0),
+        })
+    }
+
+    /// Single `model.safetensors` vs. sharded (`*.index.json`) — probe at runtime.
+    fn resolve_weight_files(repo: &hf_hub::api::sync::ApiRepo) -> Result<Vec<PathBuf>> {
+        match repo.get("model.safetensors.index.json") {
+            Ok(index_path) => {
+                let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+                let mut shards: std::collections::BTreeSet<String> = Default::default();
+                if let Some(map) = idx.get("weight_map").and_then(|v| v.as_object()) {
+                    for v in map.values() {
+                        if let Some(s) = v.as_str() {
+                            shards.insert(s.to_string());
+                        }
+                    }
+                }
+                if shards.is_empty() {
+                    bail!("model.safetensors.index.json had no weight_map entries");
+                }
+                let mut paths = Vec::with_capacity(shards.len());
+                for s in shards {
+                    paths.push(repo.get(&s).with_context(|| format!("fetch shard {s}"))?);
+                }
+                Ok(paths)
+            }
+            Err(_) => Ok(vec![repo
+                .get("model.safetensors")
+                .context("fetch model.safetensors")?]),
+        }
+    }
+
+    /// Read this generation's captured per-layer hidden states as plain f32s.
+    fn collect_activations(&self) -> Result<LayerActivations> {
+        let acts = self.model.last_activations();
+        let mut per_layer = Vec::with_capacity(acts.len());
+        for t in acts {
+            per_layer.push(t.to_vec1::<f32>()?);
+        }
+        Ok(LayerActivations { per_layer, hidden_size: self.cfg.hidden_size })
+    }
+
+    /// Sample a token id from 1-D logits `[vocab]`.
+    fn sample(&mut self, logits_1d: &Tensor, sampler: &SamplerConfig) -> Result<u32> {
+        if sampler.is_greedy() {
+            return Ok(logits_1d.argmax(D::Minus1)?.to_scalar::<u32>()?);
+        }
+        let mut logits = logits_1d.to_vec1::<f32>()?;
+        let temp = sampler.temperature as f32;
+        for l in logits.iter_mut() {
+            *l /= temp;
+        }
+        // softmax (numerically stable)
+        let maxv = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = logits.iter().map(|l| (l - maxv).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in probs.iter_mut() {
+            *p /= sum;
+        }
+        // nucleus (top-p) truncation
+        if let Some(top_p) = sampler.top_p {
+            let top_p = top_p as f32;
+            let mut order: Vec<usize> = (0..probs.len()).collect();
+            order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+            let mut cum = 0.0f32;
+            let mut cutoff = order.len();
+            for (rank, &i) in order.iter().enumerate() {
+                cum += probs[i];
+                if cum > top_p {
+                    cutoff = rank + 1;
+                    break;
+                }
+            }
+            let keep: std::collections::HashSet<usize> = order[..cutoff].iter().copied().collect();
+            let mut newsum = 0.0f32;
+            for (i, p) in probs.iter_mut().enumerate() {
+                if keep.contains(&i) {
+                    newsum += *p;
+                } else {
+                    *p = 0.0;
+                }
+            }
+            for p in probs.iter_mut() {
+                *p /= newsum;
+            }
+        }
+        // inverse-CDF sample
+        let r: f32 = self.rng.gen::<f32>();
+        let mut acc = 0.0f32;
+        for (i, p) in probs.iter().enumerate() {
+            acc += *p;
+            if r < acc {
+                return Ok(i as u32);
+            }
+        }
+        Ok((probs.len() - 1) as u32)
+    }
+
+    pub fn token_ids(&self) -> &[u32] {
+        &self.token_ids
+    }
+    pub fn position(&self) -> usize {
+        self.position
+    }
+}
+
+impl Backend for CandleBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn device(&self) -> Device {
+        self.eng_device
+    }
+    fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>> {
+        let enc = self.tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    fn detokenize(&self, tokens: &[u32]) -> Result<String> {
+        self.tokenizer
+            .decode(tokens, true)
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn prefill(&mut self, tokens: &[u32], sampler: &SamplerConfig) -> Result<StepResult> {
+        if tokens.is_empty() {
+            return Err(anyhow!("prefill requires at least one prompt token"));
+        }
+        self.model.clear_kv_cache();
+        self.position = 0;
+        self.token_ids = tokens.to_vec();
+        self.rng = StdRng::seed_from_u64(sampler.seed);
+
+        let input = Tensor::new(tokens, &self.device)?.unsqueeze(0)?; // [1, seq]
+        let logits = self.model.forward(&input, 0)?; // [1, 1, vocab]
+        self.position += tokens.len();
+
+        let activations = self.collect_activations()?;
+        let last = logits.i((0, 0))?.to_dtype(DType::F32)?;
+        let token = self.sample(&last, sampler)?;
+        self.token_ids.push(token);
+        Ok(StepResult { token, activations })
+    }
+
+    fn step(&mut self, input_token: u32, sampler: &SamplerConfig) -> Result<StepResult> {
+        let input = Tensor::new(&[input_token], &self.device)?.unsqueeze(0)?; // [1, 1]
+        let logits = self.model.forward(&input, self.position)?;
+        self.position += 1;
+
+        let activations = self.collect_activations()?;
+        let last = logits.i((0, 0))?.to_dtype(DType::F32)?;
+        let token = self.sample(&last, sampler)?;
+        self.token_ids.push(token);
+        Ok(StepResult { token, activations })
+    }
+
+    fn get_state(&self) -> Result<RuntimeState> {
+        bail!("Snapshot (get_state) wird in Slice 1 implementiert")
+    }
+
+    fn set_state(&mut self, _state: &RuntimeState) -> Result<()> {
+        bail!("Restore (set_state) wird in Slice 1 implementiert")
+    }
+}

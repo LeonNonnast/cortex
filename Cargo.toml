@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engram-core",
+    "crates/engram-backend-candle",
+    "crates/engram-cli",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+repository = "engram"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+# Optimize dependencies (candle, gemm, …) even in dev so CPU inference is usable,
+# while our own crates stay at opt-level 0 for fast iteration.
+[profile.dev.package."*"]
+opt-level = 3

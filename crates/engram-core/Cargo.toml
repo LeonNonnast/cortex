@@ -1,0 +1,11 @@
+[package]
+name = "engram-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# engram-core is backend-agnostic: it must NOT depend on any inference engine.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

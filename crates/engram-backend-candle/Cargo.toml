@@ -1,0 +1,19 @@
+[package]
+name = "engram-backend-candle"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+candle-core = "0.11.0"
+candle-nn = "0.11.0"
+tokenizers = "0.23.1"
+hf-hub = "0.5.0"
+safetensors = "0.8.0"
+# Sampling is implemented in-crate (argmax now, seeded temp/top_p for branching),
+# so we deliberately do NOT depend on the heavyweight candle-transformers crate.
+rand = "0.8"

@@ -1,0 +1,15 @@
+/target
+**/target
+/data/snapshots/*
+!/data/snapshots/.gitkeep
+/out/*
+!/out/.gitkeep
+*.safetensors
+*.kv
+/models
+
+# local CUDA setup artifact
+*.deb
+
+# Claude Code tooling state (skills bundle, local settings) — not project source
+.claude/
