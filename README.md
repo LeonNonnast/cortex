@@ -35,8 +35,10 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **Slice 0 ✅** — load model, deterministic generation, per-layer L2-norm export.
 - **Slice 1 ✅** — snapshot/restore; bit-exact resume (greedy **and** temperature>0).
 - **Slice 2 ✅** — branching: divergent continuations from one reused snapshot.
+- **Slice 3 ✅** — tap protocol: CLI is a pure event consumer (`--events pretty|json|off`);
+  `diff` shows per-layer cosine between two snapshots' latent state.
 - **CUDA ✅** — optional GPU backend (`--features cuda`, `--device cuda`).
-- Slice 3 (tap protocol + event-driven Flight Deck) — next.
+- MVP complete. Backlog: more Flight Decks (Web/MCP), heatmap viz, KV-snapshot compression.
 
 ## Quickstart
 
