@@ -305,6 +305,10 @@ pub struct Model {
     /// engram instrumentation: last-token hidden state after embedding (index 0)
     /// and after each decoder layer (1..=num_layers), as 1-D F32 tensors.
     captured: Vec<Tensor>,
+    /// Latent-state steering: after decoder layer `L`, add `alpha · v` to the
+    /// residual stream (`v` is `[1, 1, hidden]`, broadcast over positions). This
+    /// is the off-text-manifold edit — no prompt corresponds to it.
+    steering: Option<(usize, Tensor, f64)>,
 }
 
 /// Extract the hidden-state row of the **last** sequence position for batch 0,
@@ -335,6 +339,7 @@ impl Model {
             device: vb.device().clone(),
             dtype: vb.dtype(),
             captured: Vec::new(),
+            steering: None,
         })
     }
 
@@ -376,8 +381,14 @@ impl Model {
         let mut captured: Vec<Tensor> = Vec::with_capacity(self.layers.len() + 1);
         let mut xs = self.embed_tokens.forward(input_ids)?;
         captured.push(last_token_row(&xs)?);
-        for layer in self.layers.iter_mut() {
+        for (i, layer) in self.layers.iter_mut().enumerate() {
             xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offset)?;
+            // Latent-state steering: inject the edit into the residual stream.
+            if let Some((l, v, alpha)) = &self.steering {
+                if i == *l {
+                    xs = xs.broadcast_add(&(v * *alpha)?)?;
+                }
+            }
             captured.push(last_token_row(&xs)?);
         }
         self.captured = captured;
@@ -409,6 +420,20 @@ impl Model {
             .iter()
             .map(|l| l.self_attn.last_importance.clone().unwrap_or_default())
             .collect()
+    }
+
+    /// Set (or clear) residual steering: after layer `l`, add `alpha · v`.
+    /// `v` is a 1-D `[hidden]` tensor; it is reshaped/cast to match the model.
+    pub fn set_steering(&mut self, steering: Option<(usize, Tensor, f64)>) -> Result<()> {
+        self.steering = match steering {
+            Some((l, v, alpha)) => {
+                let h = v.elem_count();
+                let v = v.reshape((1, 1, h))?.to_dtype(self.dtype)?.to_device(&self.device)?;
+                Some((l, v, alpha))
+            }
+            None => None,
+        };
+        Ok(())
     }
 
     /// Restore each decoder layer's KV-cache. `kvs.len()` must equal the layer
@@ -471,6 +496,10 @@ impl ModelForCausalLM {
 
     pub fn kv_importance(&self) -> Vec<Vec<f32>> {
         self.base_model.kv_importance()
+    }
+
+    pub fn set_steering(&mut self, steering: Option<(usize, Tensor, f64)>) -> Result<()> {
+        self.base_model.set_steering(steering)
     }
 
     pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {

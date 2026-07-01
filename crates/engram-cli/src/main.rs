@@ -285,6 +285,28 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         reps: usize,
     },
+    /// Latent-state engineering (L1): build a contrastive steering vector, sweep
+    /// its coefficient α, and measure P(target token) — a continuous behavioral
+    /// dial. Compares against a text-prompt baseline: can prompting match the
+    /// calibrated control an off-manifold edit gives?
+    Steer {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        /// Decoder layer after which to inject the steering vector.
+        #[arg(long, default_value_t = 14)]
+        layer: usize,
+        /// Neutral probe prompt; we read the next-token distribution after it.
+        #[arg(long, default_value = "All in all, the movie was")]
+        probe: String,
+        /// Positive / negative readout tokens (first sub-token is used).
+        #[arg(long, default_value = " great")]
+        pos_token: String,
+        #[arg(long, default_value = " terrible")]
+        neg_token: String,
+        /// Tokens of steered continuation to print (coherence eyeball).
+        #[arg(long, default_value_t = 12)]
+        gen: usize,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -733,6 +755,82 @@ fn main() -> Result<()> {
                 "\nN→∞ speedup → {asymptote:.2}×  (= (prefill+gen)/(restore+gen)).\n\
                  Branching amortizes the doc prefill; text pays it every time. The win\n\
                  grows with the prefill:gen ratio — long context, short continuations win most."
+            );
+        }
+
+        Cmd::Steer { model, layer, probe, pos_token, neg_token, gen } => {
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let pos = to_vec(&[
+                "I love this so much, it's absolutely wonderful and delightful!",
+                "What a fantastic, joyful, brilliant experience.",
+                "This is amazing, superb, and truly excellent.",
+                "Everything here is great, happy, and beautiful.",
+                "An outstanding, marvelous, and lovely day.",
+            ]);
+            let neg = to_vec(&[
+                "I hate this so much, it's absolutely awful and dreadful.",
+                "What a terrible, miserable, gloomy experience.",
+                "This is horrible, dreadful, and truly appalling.",
+                "Everything here is bad, sad, and ugly.",
+                "A disgusting, dismal, and lousy day.",
+            ]);
+            eprintln!("Building steering vector at layer {layer} from {}+{} examples …", pos.len(), neg.len());
+            let v = b.steering_vector(&pos, &neg, layer)?;
+
+            let probe_tok = b.tokenize(&probe)?;
+            let pos_id = *b.tokenize(&pos_token)?.first().context("empty pos token")? as usize;
+            let neg_id = *b.tokenize(&neg_token)?.first().context("empty neg token")? as usize;
+            let greedy = SamplerConfig::greedy();
+            // (P(pos), P(neg), top-1 prob, entropy in nats)
+            let readout = |probs: &[f32]| -> (f32, f32, f32, f32) {
+                let top1 = probs.iter().cloned().fold(0.0f32, f32::max);
+                let ent: f32 = probs.iter().filter(|&&p| p > 0.0).map(|&p| -p * p.ln()).sum();
+                (probs[pos_id], probs[neg_id], top1, ent)
+            };
+
+            println!("\n=== Steering sweep (layer {layer}, unit vector; α = residual magnitude added) ===");
+            println!("probe: {probe:?}  ·  readout P('{}') vs P('{}')", pos_token.trim(), neg_token.trim());
+            println!("\n    α | P(pos) | P(neg) | top1 | entropy | steered continuation");
+            println!("  ----+--------+--------+------+---------+----------------------");
+            for &alpha in &[-16.0f64, -8.0, -4.0, -2.0, 0.0, 2.0, 4.0, 8.0, 16.0] {
+                b.set_steering_vec(layer, &v, alpha)?;
+                let sr = b.prefill(&probe_tok, &greedy)?;
+                let probs = inspector::softmax(&sr.logits);
+                let (ppos, pneg, top1, ent) = readout(&probs);
+                let rest = continue_from(&mut b, sr.token, gen.saturating_sub(1), &greedy)?;
+                let mut cont = vec![sr.token];
+                cont.extend(rest);
+                let text = b.detokenize(&cont)?.replace('\n', " ");
+                let text: String = text.chars().take(46).collect();
+                println!("  {alpha:>4.0}| {ppos:>6.3} | {pneg:>6.3} | {top1:>4.2} | {ent:>7.3} | {text}");
+            }
+            b.clear_steering()?;
+
+            println!("\n=== Prompt baseline (no steering) — can text hit calibrated values? ===");
+            println!("  P(pos) | P(neg) | prompt prefix");
+            println!("  -------+--------+--------------");
+            let prompts = [
+                "",
+                "Be positive. ",
+                "Be very positive and enthusiastic. ",
+                "Be extremely enthusiastic and overjoyed! ",
+                "Be negative. ",
+                "Be extremely negative, miserable and bleak. ",
+            ];
+            for p in prompts {
+                let toks = b.tokenize(&format!("{p}{probe}"))?;
+                let sr = b.prefill(&toks, &greedy)?;
+                let probs = inspector::softmax(&sr.logits);
+                let (ppos, pneg, _, _) = readout(&probs);
+                let label = if p.is_empty() { "(none)" } else { p.trim() };
+                println!("  {ppos:>6.3} | {pneg:>6.3} | {label}");
+            }
+            println!(
+                "\nRead: does α give a smooth, monotonic, bidirectional P(pos) dial while\n\
+                 staying coherent (top1/entropy not collapsing), where prompts only jump\n\
+                 or saturate? That is control an off-manifold edit has and text lacks."
             );
         }
 

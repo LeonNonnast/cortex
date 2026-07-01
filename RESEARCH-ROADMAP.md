@@ -63,6 +63,7 @@ Transformationen (`--compress`, zwischen Freeze und Restore):
 5. **⚠️ Der Pivot — Text gewinnt bei reiner Doc-Speicherung:** das Doc als Text ist ~4 Größenordnungen kleiner als der volle KV und beim Neu-Prefillen verlustfrei. **engrams Wert liegt also NICHT in der Speichergröße**, sondern in (a) **Compute-Amortisation** und (b) **Zuständen, die aus keinem Text rekonstruierbar sind** (Sampling-RNG, editierte/gesteuerte Zustände, Verständnis das in keinem Text steht).
 6. **Compute-Achse gemessen** (`engram bench`, 197-Token-Doc, CPU F32): **Restore = 0,8 ms vs. Prefill = 3439 ms** — der Branch-Shortcut spart den *kompletten* Prefill (~4300× billiger als Re-Prefill). End-to-End-Speedup ≈ **1 + Prefill/Generierung** (Generierung kostet beide Strategien gleich): tiefer Kontext + **kurze** Fortsetzungen (gen=2) → bis **5,3×** (N=16: 4,2×); lange Einzel-Fortsetzungen (gen=16) → nur ~1,4×. **engrams Compute-Nische = viele kurze divergente Branches aus einem tiefen Kontext** (What-if / Tree-of-Thought). Für eine einzelne lange Fortsetzung ist Text-Re-Prefill fast ebenbürtig — das rechtfertigt Phase 5 *genau dann*, wenn der Anwendungsfall Branching ist.
 7. **GPU (BF16, RTX 2000 Ada) — kontraintuitiv:** absolut ~25–48× schneller (Prefill 71 ms, Gen ~20 ms/Token), aber der Branching-**Speedup schrumpft**: gen=2 → **2,5×** (statt CPU 5,3×), gen=16 → 1,2×. Grund: die GPU beschleunigt den *parallelen* Prefill (48×) stärker als die *sequenzielle* Generierung (26×), also wird der Prefill relativ billiger → weniger zu amortisieren. **Der Branching-Compute-Vorteil ist am größten, wo Prefill teuer relativ zur Generierung ist** — CPU, oder lange Kontexte (Prefill wächst mit der Sequenzlänge). (Vorhersage „GPU-Vorteil größer" war falsch.)
+8. **⭐ Leg (b), erster Beleg — Steering gibt einen Regler, den Text nicht hat** (`engram steer`, Layer 14, Positivität): kontrastiver Vektor, α-Sweep. P(„great") steigt **monoton** 0,007→0,056, P(„terrible") fällt monoton 0,039→0,000, **Entropie bleibt ~4,2 (kein Kollaps)** — kohärente Kontrolle über den ganzen Bereich (α=−16 „a complete waste of time" → α=+16 „a great success… very enthusiastic"). Prompt-Baseline dagegen **nicht-monoton** („extremely" 0,075 < „very" 0,096), springt/sättigt. → Off-manifold-Edit liefert **kalibrierte, monotone, bidirektionale** Kontrolle, die der diskrete Prompt-Raum nicht hat. (Ehrlich: Prompts erreichen einen höheren Spitzenwert, aber ohne Kalibrierbarkeit/Monotonie; „unerreichbar durch *irgendeinen* Prompt" ist nicht bewiesen, nur „unerreichbar als kalibrierter Regler".)
 
 ---
 
@@ -88,7 +89,10 @@ Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht geb
 
 ### Phase 4 — Harte Front
 - ✅ **4.2 State-Editing (erste Stufe)** (`noise:P`) — Robustheit gegen Perturbation.
-- 🔬 **4.2b Gezieltes Editing/Steering** — Zustand Richtung gewünschter Repräsentation schieben (nicht zufällig); Zustände, die kein Prompt erzeugt.
+- ✅ **4.2b Steering (L1)** (`engram steer`) — Befund #8: kalibrierter monotoner Regler, den Prompts nicht haben. **Nordstern des Projekts.**
+- 🔬 **L1b Steering härten** — höheres α bis zur Kohärenzgrenze; Layer-Sweep (wo steuert es am besten?); stärkere Prompt-Suche (optimierte/paraphrasierte Prompts) als Baseline; log-odds-Readout.
+- 🔬 **L2 Zustands-Algebra** — state(A) ⊕ state(B) mischen/interpolieren: der *reinste* Unerreichbarkeits-Anspruch (Text ist sequenziell, ein Blend nicht).
+- 🔬 **L3 Optimierte Gist-Zustände** — kompakten Zustand per Gradient auf ein Verhaltensziel trimmen (KL als Loss).
 - 🔬 **4.3 Skalierung** — Docs mit mehreren hundert→tausend Tokens (Harness via `--doc-file` trägt das); größere Modelle; GPU (CUDA-Pfad existiert).
 - 📋 **4.1 Gelernte KV-Kompression** *(Spec, Mehr-Session)*:
   Kleinen **Encoder** trainieren, der den KV-Cache in *k* gelernte „Gist"-Vektoren projiziert,

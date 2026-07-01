@@ -190,6 +190,67 @@ impl CandleBackend {
         self.position
     }
 
+    /// Prefill `text` (steering OFF) and return the last-token hidden state at
+    /// `layer` (0 = embedding, 1..=N = after decoder layer) as plain f32s.
+    pub fn capture_layer(&mut self, text: &str, layer: usize) -> Result<Vec<f32>> {
+        let toks = self.tokenize(text)?;
+        self.model.set_steering(None)?;
+        self.prefill(&toks, &SamplerConfig::greedy())?;
+        let acts = self.model.last_activations();
+        let t = acts.get(layer).context("steering layer index out of range")?;
+        Ok(t.to_vec1::<f32>()?)
+    }
+
+    /// Contrastive steering vector at `layer`: unit-normalized difference of the
+    /// mean hidden states of the positive vs. negative example sets.
+    pub fn steering_vector(
+        &mut self,
+        pos: &[String],
+        neg: &[String],
+        layer: usize,
+    ) -> Result<Vec<f32>> {
+        anyhow::ensure!(!pos.is_empty() && !neg.is_empty(), "need >=1 positive and negative example");
+        let h = self.cfg.hidden_size;
+        // Injection adds after decoder layer `layer` (= activation index layer+1,
+        // since capture index 0 is the embedding). Extract at the same point.
+        let act_idx = layer + 1;
+        let mean = |sets: &[String], me: &mut Self| -> Result<Vec<f32>> {
+            let mut acc = vec![0f32; h];
+            for s in sets {
+                let a = me.capture_layer(s, act_idx)?;
+                anyhow::ensure!(a.len() == h, "activation dim {} != hidden {h}", a.len());
+                for (i, x) in a.iter().enumerate() {
+                    acc[i] += x;
+                }
+            }
+            let n = sets.len() as f32;
+            for x in acc.iter_mut() {
+                *x /= n;
+            }
+            Ok(acc)
+        };
+        let mp = mean(pos, self)?;
+        let mn = mean(neg, self)?;
+        let mut v: Vec<f32> = (0..h).map(|i| mp[i] - mn[i]).collect();
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+        }
+        Ok(v)
+    }
+
+    /// Activate residual steering: after `layer`, add `alpha · v` (v is `[hidden]`).
+    pub fn set_steering_vec(&mut self, layer: usize, v: &[f32], alpha: f64) -> Result<()> {
+        let t = Tensor::new(v, &self.device)?;
+        Ok(self.model.set_steering(Some((layer, t, alpha)))?)
+    }
+
+    pub fn clear_steering(&mut self) -> Result<()> {
+        Ok(self.model.set_steering(None)?)
+    }
+
     /// Apply a lossy [`Compression`] to a frozen state's KV-cache, returning the
     /// degraded state (same format, restorable via `set_state`) plus the storage
     /// stats for the compression curve. `position` is deliberately preserved:
