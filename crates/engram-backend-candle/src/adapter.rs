@@ -6,7 +6,7 @@
 
 use crate::model_qwen2::{Config, ModelForCausalLM};
 use anyhow::{anyhow, bail, Context, Result};
-use candle_core::{DType, Device as CandleDevice, IndexOp, Tensor, Var, D};
+use candle_core::{DType, Device as CandleDevice, IndexOp, Tensor, D};
 use candle_nn::VarBuilder;
 use engram_core::backend::{
     Backend, Compression, CompressionStats, Device, LayerActivations, RuntimeState, SamplerConfig,
@@ -251,11 +251,23 @@ impl CandleBackend {
         Ok(self.model.set_steering(None)?)
     }
 
-    /// Learn a steering vector by gradient descent instead of deriving it
-    /// contrastively: inject a trainable vector after `layer`, run the probe
-    /// forward, and minimize `-log P(target)` via backprop through the model
-    /// (weights frozen — only the vector gets a gradient). Returns the per-step
-    /// loss history and the learned vector. CPU/F32 recommended for clean grads.
+    /// `-log P(target)` after the probe, with steering vector `vec` injected at
+    /// `layer`. The optimization objective; forward-only (no autograd).
+    fn steer_loss(&mut self, probe: &[u32], vec: &[f32], target_id: usize, layer: usize) -> Result<f32> {
+        self.set_steering_vec(layer, vec, 1.0)?;
+        let logits = self.prefill(probe, &SamplerConfig::greedy())?.logits;
+        let maxv = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = logits.iter().map(|l| (l - maxv).exp()).sum();
+        let p = (logits[target_id] - maxv).exp() / sum.max(1e-30);
+        Ok(-p.max(1e-12).ln())
+    }
+
+    /// Learn a steering vector by **gradient-free SPSA** instead of deriving it
+    /// contrastively: minimize `-log P(target)` over forward evaluations only
+    /// (candle autograd does not propagate to the injected vector — see
+    /// RESEARCH-ROADMAP L3). Each step perturbs the vector by `±c·Δ` (random
+    /// ±1 Δ), estimates the gradient from the two losses, and steps by `lr`.
+    /// Returns the per-step loss history and the learned vector.
     pub fn learn_steering(
         &mut self,
         probe: &[u32],
@@ -263,43 +275,28 @@ impl CandleBackend {
         layer: usize,
         steps: usize,
         lr: f64,
+        c: f64,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let h = self.cfg.hidden_size;
-        let v = Var::zeros(h, DType::F32, &self.device)?;
-        let input = Tensor::new(probe, &self.device)?.unsqueeze(0)?; // [1, seq]
+        let mut v = vec![0f32; h];
+        let mut rng = StdRng::seed_from_u64(0x5EED_5EED);
+        let c = c as f32;
+        let lr = lr as f32;
         let mut losses = Vec::with_capacity(steps);
-        for step in 0..steps {
-            // Reshape the Var *directly* (the reshape node references the Var, so
-            // backward reaches it) and store verbatim — cloning the tensor first
-            // would strand the gradient on a non-variable copy.
-            let vt = v.reshape((1, 1, h))?;
-            self.model.set_steering_raw(Some((layer, vt, 1.0)));
-            self.model.clear_kv_cache();
-            let logits = self.model.forward(&input, 0)?; // [1, 1, vocab], differentiable
-            let last = logits.i((0, 0))?;
-            let logp = candle_nn::ops::log_softmax(&last, D::Minus1)?;
-            let loss = logp.i(target_id)?.neg()?; // -log P(target)
-            losses.push(loss.to_scalar::<f32>()?);
-            let grads = loss.backward()?;
-            match grads.get(v.as_tensor()) {
-                Some(g) => {
-                    if step == 0 {
-                        let gn = g.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
-                        eprintln!("[learn] step0 grad-norm = {gn:.6}");
-                    }
-                    let updated = (v.as_tensor() - g.affine(lr, 0.0)?)?;
-                    v.set(&updated)?;
-                }
-                None => {
-                    if step == 0 {
-                        eprintln!("[learn] NO gradient reached the steering vector (graph not connected)");
-                    }
-                }
+        for _ in 0..steps {
+            let delta: Vec<f32> = (0..h).map(|_| if rng.gen::<bool>() { 1.0 } else { -1.0 }).collect();
+            let vp: Vec<f32> = v.iter().zip(&delta).map(|(x, d)| x + c * d).collect();
+            let vm: Vec<f32> = v.iter().zip(&delta).map(|(x, d)| x - c * d).collect();
+            let lp = self.steer_loss(probe, &vp, target_id, layer)?;
+            let lm = self.steer_loss(probe, &vm, target_id, layer)?;
+            let coef = (lp - lm) / (2.0 * c); // Δ is ±1, so 1/Δ = Δ
+            for (x, d) in v.iter_mut().zip(&delta) {
+                *x -= lr * coef * d;
             }
+            losses.push((lp + lm) * 0.5);
         }
-        self.model.set_steering(None)?;
-        let learned = v.as_tensor().to_vec1::<f32>()?;
-        Ok((losses, learned))
+        self.clear_steering()?;
+        Ok((losses, v))
     }
 
     /// Cosine similarity between two equal-length vectors.
