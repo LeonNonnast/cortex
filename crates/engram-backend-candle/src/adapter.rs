@@ -251,6 +251,51 @@ impl CandleBackend {
         Ok(self.model.set_steering(None)?)
     }
 
+    /// State algebra: element-wise interpolate two same-shape KV states,
+    /// `(1-t)·A + t·B`. The result is a state reachable by *no* single text —
+    /// text is sequential, a blend is not. Metadata is taken from `a`.
+    pub fn blend_states(&self, a: &RuntimeState, b: &RuntimeState, t: f64) -> Result<RuntimeState> {
+        use std::collections::HashMap;
+        let ma: HashMap<String, Tensor> =
+            candle_core::safetensors::load_buffer(&a.kv_blob, &self.device)?;
+        let mb: HashMap<String, Tensor> =
+            candle_core::safetensors::load_buffer(&b.kv_blob, &self.device)?;
+        let n = self.cfg.num_hidden_layers;
+        let mut out: HashMap<String, Tensor> = HashMap::new();
+        for i in 0..n {
+            for which in ["k", "v"] {
+                let key = format!("{i}.{which}");
+                match (ma.get(&key), mb.get(&key)) {
+                    (Some(ta), Some(tb)) => {
+                        anyhow::ensure!(
+                            ta.dims() == tb.dims(),
+                            "blend shape mismatch at {key}: {:?} vs {:?}",
+                            ta.dims(),
+                            tb.dims()
+                        );
+                        let blended = (ta.affine(1.0 - t, 0.0)? + tb.affine(t, 0.0)?)?;
+                        out.insert(key, blended.contiguous()?);
+                    }
+                    (None, None) => {}
+                    _ => bail!("blend: KV for layer {i} half-present"),
+                }
+            }
+        }
+        if out.is_empty() {
+            bail!("no KV to blend");
+        }
+        let kv_blob = safetensors::tensor::serialize(&out, None)
+            .map_err(|e| anyhow!("serialize blended kv: {e}"))?;
+        Ok(RuntimeState {
+            schema_version: a.schema_version,
+            token_ids: a.token_ids.clone(),
+            position: a.position,
+            rng_seed: a.rng_seed,
+            rng_draws: a.rng_draws,
+            kv_blob,
+        })
+    }
+
     /// Apply a lossy [`Compression`] to a frozen state's KV-cache, returning the
     /// degraded state (same format, restorable via `set_state`) plus the storage
     /// stats for the compression curve. `position` is deliberately preserved:

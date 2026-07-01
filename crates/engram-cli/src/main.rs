@@ -307,6 +307,23 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         gen: usize,
     },
+    /// Latent-state engineering (L2): blend two KV states element-wise,
+    /// (1-t)·A + t·B, and sweep t. A state reachable by no single text — text is
+    /// sequential, a blend is not. Reads P(A-token) vs P(B-token) across the mix.
+    Blend {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long, default_value = "I really love cats. Cats are the best. My favorite animal is the")]
+        ctx_a: String,
+        #[arg(long, default_value = "I really love dogs. Dogs are the best. My favorite animal is the")]
+        ctx_b: String,
+        #[arg(long, default_value = " cat")]
+        pos_token: String,
+        #[arg(long, default_value = " dog")]
+        neg_token: String,
+        #[arg(long, default_value_t = 12)]
+        gen: usize,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -851,6 +868,56 @@ fn main() -> Result<()> {
                 "\nRead: does α give a smooth, monotonic, bidirectional P(pos) dial while\n\
                  staying coherent (top1/entropy not collapsing), where prompts only jump\n\
                  or saturate? That is control an off-manifold edit has and text lacks."
+            );
+        }
+
+        Cmd::Blend { model, ctx_a, ctx_b, pos_token, neg_token, gen } => {
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let greedy = SamplerConfig::greedy();
+            let ta = b.tokenize(&ctx_a)?;
+            let tb = b.tokenize(&ctx_b)?;
+            // Front-truncate both to a shared length so the KV shapes match and
+            // the trailing (probe) tokens line up; feed the shared last token.
+            let l = ta.len().min(tb.len());
+            anyhow::ensure!(l >= 2, "contexts must be >= 2 tokens after alignment");
+            let a2 = &ta[ta.len() - l..];
+            let b2 = &tb[tb.len() - l..];
+            let feed = a2[l - 1];
+            let pos_id = *b.tokenize(&pos_token)?.first().context("empty pos token")? as usize;
+            let neg_id = *b.tokenize(&neg_token)?.first().context("empty neg token")? as usize;
+
+            // Freeze each context (all but the last, shared, token).
+            b.prefill(&a2[..l - 1], &greedy)?;
+            let state_a = b.get_state()?;
+            b.prefill(&b2[..l - 1], &greedy)?;
+            let state_b = b.get_state()?;
+
+            println!("\n=== State blend (1-t)·A + t·B — A='{}' vs B='{}' ===", pos_token.trim(), neg_token.trim());
+            println!("ctx A: {ctx_a:?}\nctx B: {ctx_b:?}");
+            println!("\n    t | P(A) | P(B) | logodds | top1 | entropy | continuation");
+            println!("  ----+------+------+---------+------+---------+-------------");
+            for &t in &[0.0f64, 0.25, 0.5, 0.75, 1.0] {
+                let blended = b.blend_states(&state_a, &state_b, t)?;
+                b.set_state(&blended)?;
+                let sr = b.step(feed, &greedy)?;
+                let probs = inspector::softmax(&sr.logits);
+                let pa = probs[pos_id];
+                let pb = probs[neg_id];
+                let lo = (pa.max(1e-9) / pb.max(1e-9)).ln();
+                let top1 = probs.iter().cloned().fold(0.0f32, f32::max);
+                let ent: f32 = probs.iter().filter(|&&p| p > 0.0).map(|&p| -p * p.ln()).sum();
+                let rest = continue_from(&mut b, sr.token, gen.saturating_sub(1), &greedy)?;
+                let mut cont = vec![sr.token];
+                cont.extend(rest);
+                let text: String =
+                    b.detokenize(&cont)?.replace('\n', " ").chars().take(40).collect();
+                println!("  {t:>4.2}| {pa:>4.3}| {pb:>4.3}| {lo:>7.2} | {top1:>4.2} | {ent:>7.3} | {text}");
+            }
+            println!(
+                "\nRead: does t give a smooth, coherent crossover between the two primed\n\
+                 continuations (a mix no single prompt can express), or does the blend\n\
+                 collapse into incoherence off the text manifold?"
             );
         }
 
