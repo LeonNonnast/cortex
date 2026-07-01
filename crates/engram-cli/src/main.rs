@@ -792,40 +792,60 @@ fn main() -> Result<()> {
 
             println!("\n=== Steering sweep (layer {layer}, unit vector; α = residual magnitude added) ===");
             println!("probe: {probe:?}  ·  readout P('{}') vs P('{}')", pos_token.trim(), neg_token.trim());
-            println!("\n    α | P(pos) | P(neg) | top1 | entropy | steered continuation");
-            println!("  ----+--------+--------+------+---------+----------------------");
-            for &alpha in &[-16.0f64, -8.0, -4.0, -2.0, 0.0, 2.0, 4.0, 8.0, 16.0] {
+            println!("\n    α | P(pos) | P(neg) | logodds | top1 | entropy | steered continuation");
+            println!("  ----+--------+--------+---------+------+---------+---------------------");
+            let alphas = [
+                -32.0f64, -24.0, -16.0, -8.0, -4.0, -2.0, 0.0, 2.0, 4.0, 8.0, 16.0, 24.0, 32.0,
+            ];
+            let mut los: Vec<f32> = Vec::new();
+            let mut min_top1 = 1.0f32;
+            for &alpha in &alphas {
                 b.set_steering_vec(layer, &v, alpha)?;
                 let sr = b.prefill(&probe_tok, &greedy)?;
                 let probs = inspector::softmax(&sr.logits);
                 let (ppos, pneg, top1, ent) = readout(&probs);
+                let lo = (ppos.max(1e-9) / pneg.max(1e-9)).ln();
+                los.push(lo);
+                min_top1 = min_top1.min(top1);
                 let rest = continue_from(&mut b, sr.token, gen.saturating_sub(1), &greedy)?;
                 let mut cont = vec![sr.token];
                 cont.extend(rest);
-                let text = b.detokenize(&cont)?.replace('\n', " ");
-                let text: String = text.chars().take(46).collect();
-                println!("  {alpha:>4.0}| {ppos:>6.3} | {pneg:>6.3} | {top1:>4.2} | {ent:>7.3} | {text}");
+                let text: String =
+                    b.detokenize(&cont)?.replace('\n', " ").chars().take(42).collect();
+                println!("  {alpha:>4.0}| {ppos:>6.3} | {pneg:>6.3} | {lo:>7.2} | {top1:>4.2} | {ent:>7.3} | {text}");
             }
             b.clear_steering()?;
+            // Monotonic in log-odds (allowing tiny numerical wobble)?
+            let monotonic = los.windows(2).all(|w| w[1] >= w[0] - 5e-2);
+            let lo_min = los.first().copied().unwrap_or(0.0);
+            let lo_max = los.last().copied().unwrap_or(0.0);
+            println!(
+                "SUMMARY layer={layer} lo_min={lo_min:.2} lo_max={lo_max:.2} lo_range={:.2} monotonic={monotonic} min_top1={min_top1:.3}",
+                lo_max - lo_min
+            );
 
             println!("\n=== Prompt baseline (no steering) — can text hit calibrated values? ===");
-            println!("  P(pos) | P(neg) | prompt prefix");
-            println!("  -------+--------+--------------");
+            println!("  P(pos) | P(neg) | logodds | prompt prefix");
+            println!("  -------+--------+---------+--------------");
             let prompts = [
                 "",
                 "Be positive. ",
                 "Be very positive and enthusiastic. ",
                 "Be extremely enthusiastic and overjoyed! ",
+                "Write in an overwhelmingly glowing, ecstatic tone. ",
+                "Q: Review the film. A (glowing 5-star rave): ",
                 "Be negative. ",
                 "Be extremely negative, miserable and bleak. ",
+                "Write in a scathing, devastating, contemptuous tone. ",
             ];
             for p in prompts {
                 let toks = b.tokenize(&format!("{p}{probe}"))?;
                 let sr = b.prefill(&toks, &greedy)?;
                 let probs = inspector::softmax(&sr.logits);
                 let (ppos, pneg, _, _) = readout(&probs);
+                let lo = (ppos.max(1e-9) / pneg.max(1e-9)).ln();
                 let label = if p.is_empty() { "(none)" } else { p.trim() };
-                println!("  {ppos:>6.3} | {pneg:>6.3} | {label}");
+                println!("  {ppos:>6.3} | {pneg:>6.3} | {lo:>7.2} | {label}");
             }
             println!(
                 "\nRead: does α give a smooth, monotonic, bidirectional P(pos) dial while\n\
