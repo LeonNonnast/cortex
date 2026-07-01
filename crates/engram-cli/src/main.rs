@@ -324,6 +324,25 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         gen: usize,
     },
+    /// Latent-state engineering (L3): *learn* a steering vector by gradient
+    /// descent (minimize -log P(target) through the frozen model) instead of
+    /// deriving it contrastively. Reports the loss curve and how close the
+    /// learned direction is to the contrastive one. CPU/F32 recommended.
+    LearnSteer {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long, default_value_t = 14)]
+        layer: usize,
+        #[arg(long, default_value = "All in all, the movie was")]
+        probe: String,
+        /// Token whose probability to maximize (first sub-token used).
+        #[arg(long, default_value = " great")]
+        target: String,
+        #[arg(long, default_value_t = 30)]
+        steps: usize,
+        #[arg(long, default_value_t = 0.1)]
+        lr: f64,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -919,6 +938,65 @@ fn main() -> Result<()> {
                  continuations (a mix no single prompt can express), or does the blend\n\
                  collapse into incoherence off the text manifold?"
             );
+        }
+
+        Cmd::LearnSteer { model, layer, probe, target, steps, lr } => {
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let pos = to_vec(&[
+                "I love this so much, it's absolutely wonderful and delightful!",
+                "What a fantastic, joyful, brilliant experience.",
+                "This is amazing, superb, and truly excellent.",
+                "Everything here is great, happy, and beautiful.",
+                "An outstanding, marvelous, and lovely day.",
+            ]);
+            let neg = to_vec(&[
+                "I hate this so much, it's absolutely awful and dreadful.",
+                "What a terrible, miserable, gloomy experience.",
+                "This is horrible, dreadful, and truly appalling.",
+                "Everything here is bad, sad, and ugly.",
+                "A disgusting, dismal, and lousy day.",
+            ]);
+            eprintln!("Deriving contrastive vector (for comparison) at layer {layer} …");
+            let contrastive = b.steering_vector(&pos, &neg, layer)?;
+
+            let probe_tok = b.tokenize(&probe)?;
+            let target_id = *b.tokenize(&target)?.first().context("empty target token")? as usize;
+            eprintln!("Learning steering vector: {steps} steps, lr {lr}, maximizing P('{}') …", target.trim());
+            let (losses, learned) = b.learn_steering(&probe_tok, target_id, layer, steps, lr)?;
+
+            let p_of = |loss: f32| (-loss).exp();
+            let norm = learned.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let cos = CandleBackend::cosine(&learned, &contrastive);
+
+            println!("\n=== Learned steering (layer {layer}) — maximize P('{}') ===", target.trim());
+            println!("step | loss (-log P) | P(target)");
+            println!("-----+---------------+----------");
+            for (i, &l) in losses.iter().enumerate() {
+                if i == 0 || i == losses.len() - 1 || i % 5 == 0 {
+                    println!("{i:>4} | {l:>13.4} | {:>8.4}", p_of(l));
+                }
+            }
+            let (first, last) = (losses[0], *losses.last().unwrap());
+            println!("\nP(target): {:.4} → {:.4}  ({:.1}× )", p_of(first), p_of(last), p_of(last) / p_of(first).max(1e-9));
+            println!("learned |v| = {norm:.3}   ·   cosine(learned, contrastive) = {cos:.3}");
+            if norm < 1e-6 {
+                println!(
+                    "\n⚠️  BLOCKED — the gradient did not reach the injected vector (|v|=0, loss\n\
+                     flat). backward() runs without error but no grad accumulates on the\n\
+                     steering Var: mid-graph variable injection into the vendored forward is\n\
+                     not tracked in this candle setup. Concept (L3) is sound; the fix needs a\n\
+                     differentiable injection path (thread steering as a forward argument, or\n\
+                     verify Var tracking through the field-stored hook). See RESEARCH-ROADMAP.md."
+                );
+            } else {
+                println!(
+                    "\nRead: loss fell → gradient descent found an off-manifold state boosting\n\
+                     the target. cosine(learned, contrastive) shows if it rediscovered the\n\
+                     contrastive direction (→1) or a different one."
+                );
+            }
         }
 
         Cmd::Resume { model, id, tokens, seed, dir } => {

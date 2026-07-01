@@ -6,7 +6,7 @@
 
 use crate::model_qwen2::{Config, ModelForCausalLM};
 use anyhow::{anyhow, bail, Context, Result};
-use candle_core::{DType, Device as CandleDevice, IndexOp, Tensor, D};
+use candle_core::{DType, Device as CandleDevice, IndexOp, Tensor, Var, D};
 use candle_nn::VarBuilder;
 use engram_core::backend::{
     Backend, Compression, CompressionStats, Device, LayerActivations, RuntimeState, SamplerConfig,
@@ -249,6 +249,69 @@ impl CandleBackend {
 
     pub fn clear_steering(&mut self) -> Result<()> {
         Ok(self.model.set_steering(None)?)
+    }
+
+    /// Learn a steering vector by gradient descent instead of deriving it
+    /// contrastively: inject a trainable vector after `layer`, run the probe
+    /// forward, and minimize `-log P(target)` via backprop through the model
+    /// (weights frozen — only the vector gets a gradient). Returns the per-step
+    /// loss history and the learned vector. CPU/F32 recommended for clean grads.
+    pub fn learn_steering(
+        &mut self,
+        probe: &[u32],
+        target_id: usize,
+        layer: usize,
+        steps: usize,
+        lr: f64,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let h = self.cfg.hidden_size;
+        let v = Var::zeros(h, DType::F32, &self.device)?;
+        let input = Tensor::new(probe, &self.device)?.unsqueeze(0)?; // [1, seq]
+        let mut losses = Vec::with_capacity(steps);
+        for step in 0..steps {
+            // Reshape the Var *directly* (the reshape node references the Var, so
+            // backward reaches it) and store verbatim — cloning the tensor first
+            // would strand the gradient on a non-variable copy.
+            let vt = v.reshape((1, 1, h))?;
+            self.model.set_steering_raw(Some((layer, vt, 1.0)));
+            self.model.clear_kv_cache();
+            let logits = self.model.forward(&input, 0)?; // [1, 1, vocab], differentiable
+            let last = logits.i((0, 0))?;
+            let logp = candle_nn::ops::log_softmax(&last, D::Minus1)?;
+            let loss = logp.i(target_id)?.neg()?; // -log P(target)
+            losses.push(loss.to_scalar::<f32>()?);
+            let grads = loss.backward()?;
+            match grads.get(v.as_tensor()) {
+                Some(g) => {
+                    if step == 0 {
+                        let gn = g.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+                        eprintln!("[learn] step0 grad-norm = {gn:.6}");
+                    }
+                    let updated = (v.as_tensor() - g.affine(lr, 0.0)?)?;
+                    v.set(&updated)?;
+                }
+                None => {
+                    if step == 0 {
+                        eprintln!("[learn] NO gradient reached the steering vector (graph not connected)");
+                    }
+                }
+            }
+        }
+        self.model.set_steering(None)?;
+        let learned = v.as_tensor().to_vec1::<f32>()?;
+        Ok((losses, learned))
+    }
+
+    /// Cosine similarity between two equal-length vectors.
+    pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if na == 0.0 || nb == 0.0 {
+            0.0
+        } else {
+            dot / (na * nb)
+        }
     }
 
     /// State algebra: element-wise interpolate two same-shape KV states,

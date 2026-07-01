@@ -384,6 +384,9 @@ impl Model {
         for (i, layer) in self.layers.iter_mut().enumerate() {
             xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offset)?;
             // Latent-state steering: inject the edit into the residual stream.
+            // Explicit broadcast_as + add (rather than broadcast_add) so the
+            // autograd graph propagates the gradient back to `v` when it is a
+            // trainable Var (L3 learned steering).
             if let Some((l, v, alpha)) = &self.steering {
                 if i == *l {
                     xs = xs.broadcast_add(&(v * *alpha)?)?;
@@ -428,12 +431,27 @@ impl Model {
         self.steering = match steering {
             Some((l, v, alpha)) => {
                 let h = v.elem_count();
-                let v = v.reshape((1, 1, h))?.to_dtype(self.dtype)?.to_device(&self.device)?;
+                // reshape is differentiable; only cast/move when actually needed,
+                // so an autograd graph (CPU/F32 training) is preserved verbatim.
+                let mut v = v.reshape((1, 1, h))?;
+                if v.dtype() != self.dtype {
+                    v = v.to_dtype(self.dtype)?;
+                }
+                if !v.device().same_device(&self.device) {
+                    v = v.to_device(&self.device)?;
+                }
                 Some((l, v, alpha))
             }
             None => None,
         };
         Ok(())
+    }
+
+    /// Store a steering tensor verbatim (already `[1,1,hidden]`, right dtype/
+    /// device). Unlike `set_steering` it does not reshape/cast/clone — so an
+    /// autograd graph on the passed tensor reaches its source `Var` intact.
+    pub fn set_steering_raw(&mut self, steering: Option<(usize, Tensor, f64)>) {
+        self.steering = steering;
     }
 
     /// Restore each decoder layer's KV-cache. `kvs.len()` must equal the layer
@@ -500,6 +518,10 @@ impl ModelForCausalLM {
 
     pub fn set_steering(&mut self, steering: Option<(usize, Tensor, f64)>) -> Result<()> {
         self.base_model.set_steering(steering)
+    }
+
+    pub fn set_steering_raw(&mut self, steering: Option<(usize, Tensor, f64)>) {
+        self.base_model.set_steering_raw(steering)
     }
 
     pub fn import_kv(&mut self, kvs: Vec<Option<(Tensor, Tensor)>>) {
