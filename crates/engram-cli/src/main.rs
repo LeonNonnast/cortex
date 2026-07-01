@@ -7,9 +7,10 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
 use std::time::{Duration, Instant};
 use engram_backend_candle::CandleBackend;
-use engram_core::backend::Device;
+use engram_core::backend::{Device, LayerActivations};
 use engram_core::state::SnapshotStore;
 use engram_core::{
     inspector, Backend, Bus, Compression, CompressionStats, Controller, Event, Observer,
@@ -97,6 +98,53 @@ fn parse_compression(s: &str) -> Result<Compression> {
     }
 }
 
+/// Canonical apply-rank of a transform in a composed pipeline. Eviction must run
+/// before quantization so quant sees the already-shrunk token set (its scale
+/// overhead is then counted on the survivors, not the discarded positions);
+/// noise (a state-edit probe) runs last, on the final stored values.
+fn transform_rank(c: &Compression) -> u8 {
+    match c {
+        Compression::Evict { .. } => 0,
+        Compression::Quant { .. } => 1,
+        Compression::Noise { .. } => 2,
+        Compression::None | Compression::Text { .. } => 3,
+    }
+}
+
+/// Parse a `--compress` spec into a *pipeline* of transforms composed with `+`
+/// (e.g. `h2o:100:4+int8ch` = evict to 100 heavy-hitter tokens, then per-vector
+/// int8 the survivors — Roadmap 2.3, orthogonal axes multiplied). A single spec
+/// (no `+`) yields a one-element pipeline, identical to the old behaviour.
+///
+/// `none` and `text[:K]` are whole-state modes, not composable — they are only
+/// valid as a lone element.
+fn parse_pipeline(s: &str) -> Result<Vec<Compression>> {
+    let parts: Vec<&str> = s.split('+').collect();
+    let mut pipeline: Vec<Compression> = parts
+        .iter()
+        .map(|p| parse_compression(p.trim()))
+        .collect::<Result<_>>()?;
+    if pipeline.len() > 1 {
+        for c in &pipeline {
+            anyhow::ensure!(
+                !matches!(c, Compression::None | Compression::Text { .. }),
+                "`none` and `text` are whole-state modes and cannot be composed with `+`"
+            );
+        }
+        // Reject duplicate transform kinds — two quants or two evicts in one
+        // pipeline is almost certainly a mistake, not a meaningful composition.
+        let mut ranks: Vec<u8> = pipeline.iter().map(transform_rank).collect();
+        ranks.sort_unstable();
+        anyhow::ensure!(
+            ranks.windows(2).all(|w| w[0] != w[1]),
+            "a pipeline may compose at most one of each transform kind (evict/quant/noise)"
+        );
+        // Apply in canonical order regardless of how the user wrote it.
+        pipeline.sort_by_key(transform_rank);
+    }
+    Ok(pipeline)
+}
+
 /// Parse `--layers A:B` into a half-open layer band `[A, B)`; empty string = all.
 fn parse_layers(s: &str) -> Result<Option<(usize, usize)>> {
     if s.is_empty() {
@@ -124,6 +172,9 @@ fn parse_device(s: &str) -> Result<Device> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Diagnostic: minimal candle autograd self-check (no model). Reports, per
+    /// op, whether a gradient reaches a trainable Var — locates the L3 break.
+    AutogradCheck,
     /// Load a model, generate N tokens, export per-layer activation norms.
     Run {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -268,6 +319,64 @@ enum Cmd {
         #[arg(long, default_value = "")]
         layers: String,
     },
+    /// Probe-*set* (Roadmap 1.2): run the fidelity probe over many cases from a
+    /// JSONL file and aggregate — turns a single anecdote into statistics.
+    /// Each line: {"doc"|"doc_file", "question", "expect"?, "fact_pos"?, "kind"?}.
+    /// Reports mean/median/p90 KL, exact-match rate, fact-hit rate, sliced by
+    /// `fact_pos` (start/mid/end) and `kind` (invented/real).
+    ProbeSet {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        /// JSONL file of probe cases (one JSON object per line; `#` lines skipped).
+        #[arg(long, default_value = "data/probes/starter.jsonl")]
+        set: String,
+        /// Number of answer tokens to score per case.
+        #[arg(long, default_value_t = 8)]
+        answer_tokens: usize,
+        /// Same transform pipeline as `probe --compress` (composes with `+`).
+        #[arg(long, default_value = "none")]
+        compress: String,
+        /// Restrict compression to layer band `A:B` (half-open); empty = all.
+        #[arg(long, default_value = "")]
+        layers: String,
+        /// Scratch dir for the per-case snapshot round-trip.
+        #[arg(long, default_value = "data/snapshots")]
+        dir: String,
+        /// Per-case aggregate CSV.
+        #[arg(long, default_value = "out/probe_set.csv")]
+        out: String,
+        /// Append-only analytics log (JSONL); one timestamped record per run.
+        #[arg(long, default_value = "out/analytics.jsonl")]
+        log: String,
+    },
+    /// Divergence geometry (Roadmap 3.2): for each compression point, measure the
+    /// per-layer latent cosine between the full-KV and compressed continuation
+    /// state AND the output KL, then correlate. Answers: does latent divergence
+    /// (cheap to read) predict where compression breaks fidelity (expensive)?
+    Geom {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long, default_value = "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.")]
+        doc: String,
+        #[arg(long)]
+        doc_file: Option<String>,
+        #[arg(long, default_value = "Question: Who is the tower named after? Answer:")]
+        question: String,
+        /// Comma-separated compression points to sweep (each may compose with `+`),
+        /// e.g. `int8ch,int4ch,evict:100,h2o:100:4,int4`. Defaults are tuned to
+        /// bite on the ~54-token default doc; raise the evict/h2o budgets for
+        /// longer docs.
+        #[arg(long, default_value = "int8ch,int8,int4ch,int4,evict:40:4,evict:20,h2o:30:4,h2o:15:4")]
+        points: String,
+        /// Scratch dir for the per-point snapshot round-trip.
+        #[arg(long, default_value = "data/snapshots")]
+        dir: String,
+        #[arg(long, default_value = "out/geom.csv")]
+        out: String,
+        /// Append-only analytics log (JSONL); one timestamped record per run.
+        #[arg(long, default_value = "out/analytics.jsonl")]
+        log: String,
+    },
     /// Compute-axis benchmark: branching from one snapshot vs. re-prefilling the
     /// document N times (the text baseline). Measures unit costs in one process
     /// (model load excluded) and tabulates wall-clock + speedup over N.
@@ -284,6 +393,12 @@ enum Cmd {
         /// Timing repetitions to average each unit cost over.
         #[arg(long, default_value_t = 5)]
         reps: usize,
+        /// CSV of unit costs + the N-table.
+        #[arg(long, default_value = "out/bench.csv")]
+        out: String,
+        /// Append-only analytics log (JSONL); one timestamped record per run.
+        #[arg(long, default_value = "out/analytics.jsonl")]
+        log: String,
     },
     /// Latent-state engineering (L1): build a contrastive steering vector, sweep
     /// its coefficient α, and measure P(target token) — a continuous behavioral
@@ -487,16 +602,17 @@ fn restored_answer_dists(
     answer: &[u32],
     id: &str,
     dir: &str,
-    compression: Compression,
+    pipeline: &[Compression],
     layers: Option<(usize, usize)>,
 ) -> Result<(Vec<Vec<f32>>, CompressionStats)> {
     let greedy = SamplerConfig::greedy();
 
     // Text baseline: no KV restore at all. Re-prefill the (truncated) document
     // text + question. Bytes = UTF-8 length of the stored text — the dense
-    // competitor the latent state has to beat.
-    if let Compression::Text { keep } = compression {
-        let k = keep.min(doc.len());
+    // competitor the latent state has to beat. Text is only valid as a lone
+    // transform (the parser rejects composing it with `+`).
+    if let [Compression::Text { keep }] = pipeline {
+        let k = (*keep).min(doc.len());
         let kept_doc = &doc[doc.len() - k..];
         b.prefill(doc, &greedy)?; // reference: what the full KV would have cost
         let full_bytes = b.get_state()?.kv_blob.len();
@@ -510,7 +626,7 @@ fn restored_answer_dists(
     // reload into the wiped model, ask the question, teacher-force the answer.
     b.prefill(doc, &greedy)?;
     let state = b.get_state()?;
-    let (state, stats) = b.degrade_state(&state, compression, layers)?;
+    let (state, stats) = b.degrade_state(&state, pipeline, layers)?;
     let mut store = SnapshotStore::open(dir)?;
     store.write_state(id, None, &state, None)?;
     let reloaded = SnapshotStore::open(dir)?.read_state(id)?;
@@ -543,11 +659,212 @@ fn continue_from(
     Ok(out)
 }
 
+/// One case in a `probe-set` JSONL file. `doc` (inline) or `doc_file` supplies
+/// the passage; `question` is the probe. `expect`/`fact_pos`/`kind` are optional
+/// labels used for the fact-hit metric and the sliced aggregates.
+#[derive(Deserialize)]
+struct ProbeCase {
+    #[serde(default)]
+    doc: String,
+    #[serde(default)]
+    doc_file: Option<String>,
+    question: String,
+    /// Substring the answer must contain to count as a "fact hit".
+    #[serde(default)]
+    expect: Option<String>,
+    /// Where the probed fact sits in the doc: "start" | "mid" | "end".
+    #[serde(default)]
+    fact_pos: Option<String>,
+    /// "invented" (only the state can know it) | "real" (pretraining control).
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// The fidelity metrics of a single probe case.
+struct CaseResult {
+    n: usize,
+    mean_kl: f32,
+    max_kl: f32,
+    top1: usize,
+    exact: bool,
+    /// `Some(true/false)` if the case had an `expect` string; `None` otherwise.
+    fact_hit: Option<bool>,
+    /// Stored size of the (compressed) state as a fraction of the full-KV bytes —
+    /// the "space" axis for the quality-vs-size comparison.
+    pct_of_full: f32,
+}
+
+/// Run one fidelity probe case (the shared core of `probe` and `probe-set`):
+/// baseline answer vs. restored-from-(compressed)-state answer, teacher-forced.
+#[allow(clippy::too_many_arguments)] // research harness knob-set
+fn run_probe_case(
+    b: &mut CandleBackend,
+    doc: &[u32],
+    question: &[u32],
+    answer_tokens: usize,
+    pipeline: &[Compression],
+    layers: Option<(usize, usize)>,
+    id: &str,
+    dir: &str,
+    expect: Option<&str>,
+) -> Result<CaseResult> {
+    let (answer, dists_a) = baseline_answer(b, doc, question, answer_tokens)?;
+    let (dists_b, stats) =
+        restored_answer_dists(b, doc, question, &answer, id, dir, pipeline, layers)?;
+    let pct_of_full = stats.effective_bytes as f32 / stats.full_bytes.max(1) as f32;
+    let mut kls = Vec::with_capacity(answer.len());
+    let mut top1 = 0usize;
+    for (pa, pb) in dists_a.iter().zip(&dists_b) {
+        kls.push(inspector::kl_divergence(pa, pb)?);
+        if inspector::argmax(pa) == inspector::argmax(pb) {
+            top1 += 1;
+        }
+    }
+    let n = kls.len();
+    let mean_kl = if n > 0 { kls.iter().sum::<f32>() / n as f32 } else { 0.0 };
+    let max_kl = kls.iter().cloned().fold(0.0f32, f32::max);
+    let b_answer: Vec<u32> = dists_b.iter().map(|p| inspector::argmax(p) as u32).collect();
+    let exact = b_answer == answer;
+    let fact_hit = match expect {
+        Some(s) if !s.is_empty() => Some(b.detokenize(&b_answer)?.contains(s)),
+        _ => None,
+    };
+    Ok(CaseResult { n, mean_kl, max_kl, top1, exact, fact_hit, pct_of_full })
+}
+
+/// Percentile of an already-sorted slice via nearest-rank; 0.0 for empty.
+fn pctl(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f32) * p).round() as usize;
+    sorted[idx]
+}
+
+/// Aggregate fidelity over a set of probe cases.
+struct Agg {
+    n: usize,
+    mean_kl: f32,
+    median_kl: f32,
+    p90_kl: f32,
+    top1_rate: f32,
+    exact_rate: f32,
+    fact_hits: usize,
+    fact_total: usize,
+}
+
+fn aggregate(rs: &[&CaseResult]) -> Agg {
+    let n = rs.len();
+    let mut kls: Vec<f32> = rs.iter().map(|r| r.mean_kl).collect();
+    kls.sort_by(f32::total_cmp);
+    let mean_kl = if n > 0 { kls.iter().sum::<f32>() / n as f32 } else { 0.0 };
+    let top1_num: usize = rs.iter().map(|r| r.top1).sum();
+    let top1_den: usize = rs.iter().map(|r| r.n).sum();
+    Agg {
+        n,
+        mean_kl,
+        median_kl: pctl(&kls, 0.5),
+        p90_kl: pctl(&kls, 0.9),
+        top1_rate: if top1_den > 0 { top1_num as f32 / top1_den as f32 } else { 0.0 },
+        exact_rate: if n > 0 { rs.iter().filter(|r| r.exact).count() as f32 / n as f32 } else { 0.0 },
+        fact_hits: rs.iter().filter(|r| r.fact_hit == Some(true)).count(),
+        fact_total: rs.iter().filter(|r| r.fact_hit.is_some()).count(),
+    }
+}
+
+fn print_agg(label: &str, a: &Agg) {
+    let fact = if a.fact_total > 0 {
+        format!("{}/{} ({:.0}%)", a.fact_hits, a.fact_total, 100.0 * a.fact_hits as f32 / a.fact_total as f32)
+    } else {
+        "—".to_string()
+    };
+    println!(
+        "{label:<16} {:>4}  {:>10.3e} {:>10.3e} {:>10.3e}  {:>6.1}%  {:>6.1}%  {fact}",
+        a.n, a.mean_kl, a.median_kl, a.p90_kl, 100.0 * a.top1_rate, 100.0 * a.exact_rate
+    );
+}
+
+/// Pearson correlation of two equal-length series; NaN if undefined (n<2 or a
+/// constant series).
+fn pearson(xs: &[f32], ys: &[f32]) -> f32 {
+    let n = xs.len();
+    if n < 2 || n != ys.len() {
+        return f32::NAN;
+    }
+    let mx = xs.iter().sum::<f32>() / n as f32;
+    let my = ys.iter().sum::<f32>() / n as f32;
+    let (mut sxy, mut sxx, mut syy) = (0.0f32, 0.0f32, 0.0f32);
+    for (&x, &y) in xs.iter().zip(ys) {
+        let (dx, dy) = (x - mx, y - my);
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    if sxx <= 0.0 || syy <= 0.0 {
+        return f32::NAN;
+    }
+    sxy / (sxx.sqrt() * syy.sqrt())
+}
+
+/// Restore the post-doc state (optionally degraded by `pipeline`), feed the
+/// question, and return the last step's per-layer activations + next-token
+/// distribution — the comparison point for `geom`'s latent-vs-output analysis.
+fn probe_point(
+    b: &mut CandleBackend,
+    doc: &[u32],
+    question: &[u32],
+    pipeline: &[Compression],
+    layers: Option<(usize, usize)>,
+) -> Result<(LayerActivations, Vec<f32>)> {
+    let greedy = SamplerConfig::greedy();
+    b.prefill(doc, &greedy)?;
+    let state = b.get_state()?;
+    let (state, _stats) = b.degrade_state(&state, pipeline, layers)?;
+    b.set_state(&state)?;
+    let mut last = None;
+    for &q in question {
+        last = Some(b.step(q, &greedy)?);
+    }
+    let sr = last.context("geom needs a non-empty question")?;
+    Ok((sr.activations, inspector::softmax(&sr.logits)))
+}
+
+/// Append one measurement record to an append-only analytics log (JSONL). Each
+/// line is a self-contained JSON object stamped with wall-clock unix seconds, so
+/// research runs accumulate into a traceable, greppable history. `record` is the
+/// caller-supplied body (config + metrics); this adds `ts_unix`.
+fn log_analytics(path: &str, mut record: serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(obj) = record.as_object_mut() {
+        obj.insert("ts_unix".to_string(), serde_json::json!(ts));
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).ok();
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open analytics log {path}"))?;
+    writeln!(f, "{}", serde_json::to_string(&record)?)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let device = parse_device(&cli.device)?;
     let style = cli.events;
     match cli.cmd {
+        Cmd::AutogradCheck => {
+            println!("candle autograd self-check (Var through single ops):");
+            print!("{}", engram_backend_candle::autograd_selfcheck()?);
+        }
         Cmd::Run { model, prompt, tokens, temperature, top_p, seed, out } => {
             eprintln!("Loading {model} (first run downloads ~3 GB) …");
             let backend = CandleBackend::load(&model, device)?;
@@ -637,7 +954,7 @@ fn main() -> Result<()> {
 
         Cmd::Probe { model, doc, doc_file, question, answer_tokens, id, dir, out, compress, layers } => {
             anyhow::ensure!(answer_tokens >= 1, "--answer-tokens must be >= 1");
-            let compression = parse_compression(&compress)?;
+            let pipeline = parse_pipeline(&compress)?;
             let layer_band = parse_layers(&layers)?;
             let doc = match &doc_file {
                 Some(path) => std::fs::read_to_string(path)
@@ -660,7 +977,7 @@ fn main() -> Result<()> {
             // reload, ask the question, teacher-forced on A's answer so the
             // per-position distributions line up.
             let (dists_b, stats) = restored_answer_dists(
-                &mut b, &doc_tok, &q_tok, &answer, &id, &dir, compression, layer_band,
+                &mut b, &doc_tok, &q_tok, &answer, &id, &dir, &pipeline, layer_band,
             )?;
 
             // Per-position KL(A || B) + top-1 agreement + exact answer match.
@@ -703,28 +1020,233 @@ fn main() -> Result<()> {
             println!("exact answer : {}", if exact { "yes" } else { "no" });
             println!("per-position KL → {out}");
 
-            match compression {
-                Compression::None => {
-                    if exact && max < 1e-3 {
-                        println!(
-                            "\n✅ ANCHOR — restored-from-disk state reproduces the uninterrupted\n   run (KL≈0). Upper bound: 100% fidelity at {bpt_full:.0} bytes/token."
-                        );
-                    } else {
-                        println!(
-                            "\n⚠️  Restored run drifted (max KL {max:.3e}, exact={exact}). For the\n   FULL-KV anchor this should not happen — investigate before trusting\n   any compression number."
-                        );
-                    }
-                }
-                _ => {
+            let is_anchor = pipeline.iter().all(|c| matches!(c, Compression::None));
+            if is_anchor {
+                if exact && max < 1e-3 {
                     println!(
-                        "\n📈 CURVE POINT '{compress}' — {:.1}% of full bytes ({bpt_eff:.0} B/tok),\n   mean KL {mean:.3e}, top-1 {top1}/{n}, exact answer={exact}.\n   (KL>0 = fidelity lost to compression; compare against the anchor.)",
-                        ratio * 100.0
+                        "\n✅ ANCHOR — restored-from-disk state reproduces the uninterrupted\n   run (KL≈0). Upper bound: 100% fidelity at {bpt_full:.0} bytes/token."
+                    );
+                } else {
+                    println!(
+                        "\n⚠️  Restored run drifted (max KL {max:.3e}, exact={exact}). For the\n   FULL-KV anchor this should not happen — investigate before trusting\n   any compression number."
                     );
                 }
+            } else {
+                println!(
+                    "\n📈 CURVE POINT '{compress}' — {:.1}% of full bytes ({bpt_eff:.0} B/tok),\n   mean KL {mean:.3e}, top-1 {top1}/{n}, exact answer={exact}.\n   (KL>0 = fidelity lost to compression; compare against the anchor.)",
+                    ratio * 100.0
+                );
             }
         }
 
-        Cmd::Bench { model, doc, doc_file, gen, reps } => {
+        Cmd::ProbeSet { model, set, answer_tokens, compress, layers, dir, out, log } => {
+            anyhow::ensure!(answer_tokens >= 1, "--answer-tokens must be >= 1");
+            let pipeline = parse_pipeline(&compress)?;
+            let layer_band = parse_layers(&layers)?;
+            let raw = std::fs::read_to_string(&set)
+                .with_context(|| format!("read probe set {set}"))?;
+            let mut cases: Vec<ProbeCase> = Vec::new();
+            for (ln, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                cases.push(
+                    serde_json::from_str(t)
+                        .with_context(|| format!("{set}:{} — invalid JSON case", ln + 1))?,
+                );
+            }
+            anyhow::ensure!(!cases.is_empty(), "no cases found in {set}");
+
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            eprintln!("{} cases, compress={compress}", cases.len());
+
+            let mut results: Vec<CaseResult> = Vec::with_capacity(cases.len());
+            // (fact_pos, kind) label per case, index-aligned with `results`.
+            let mut labels: Vec<(Option<String>, Option<String>)> = Vec::new();
+            for (i, c) in cases.iter().enumerate() {
+                let doc_text = match &c.doc_file {
+                    Some(p) => std::fs::read_to_string(p)
+                        .with_context(|| format!("case {}: read doc_file {p}", i + 1))?,
+                    None => c.doc.clone(),
+                };
+                anyhow::ensure!(!doc_text.trim().is_empty(), "case {} has an empty doc", i + 1);
+                let doc_tok = b.tokenize(&doc_text)?;
+                let q_tok = b.tokenize(&c.question)?;
+                let id = format!("probeset-{i}");
+                let r = run_probe_case(
+                    &mut b, &doc_tok, &q_tok, answer_tokens, &pipeline, layer_band, &id, &dir,
+                    c.expect.as_deref(),
+                )?;
+                let fact = r.fact_hit.map_or("—", |h| if h { "hit" } else { "miss" });
+                eprintln!(
+                    "  case {:>3}: mean KL {:.3e}  exact={}  fact={fact}",
+                    i + 1, r.mean_kl, r.exact
+                );
+                results.push(r);
+                labels.push((c.fact_pos.clone(), c.kind.clone()));
+            }
+
+            let mut csv =
+                String::from("case,fact_pos,kind,n,mean_kl,max_kl,top1,exact,fact_hit,pct_of_full\n");
+            for (i, r) in results.iter().enumerate() {
+                let (fp, kd) = &labels[i];
+                let fh = r.fact_hit.map_or(String::new(), |h| h.to_string());
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{fh},{}\n",
+                    i + 1, fp.as_deref().unwrap_or(""), kd.as_deref().unwrap_or(""),
+                    r.n, r.mean_kl, r.max_kl, r.top1, r.exact, r.pct_of_full
+                ));
+            }
+            std::fs::write(&out, csv)?;
+            let pct_of_full =
+                results.iter().map(|r| r.pct_of_full).sum::<f32>() / results.len().max(1) as f32;
+
+            let all: Vec<&CaseResult> = results.iter().collect();
+            println!("\n=== probe-set: {} cases · compress={compress} ===", results.len());
+            println!(
+                "{:<16} {:>4}  {:>10} {:>10} {:>10}  {:>7}  {:>7}  fact_hit",
+                "slice", "n", "mean_kl", "median_kl", "p90_kl", "top1", "exact"
+            );
+            let overall = aggregate(&all);
+            print_agg("overall", &overall);
+
+            let mut positions: Vec<String> = labels.iter().filter_map(|(fp, _)| fp.clone()).collect();
+            positions.sort();
+            positions.dedup();
+            for p in &positions {
+                let subset: Vec<&CaseResult> = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| labels[*i].0.as_deref() == Some(p))
+                    .map(|(_, r)| r)
+                    .collect();
+                print_agg(&format!("pos:{p}"), &aggregate(&subset));
+            }
+            let mut kinds: Vec<String> = labels.iter().filter_map(|(_, k)| k.clone()).collect();
+            kinds.sort();
+            kinds.dedup();
+            for k in &kinds {
+                let subset: Vec<&CaseResult> = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| labels[*i].1.as_deref() == Some(k))
+                    .map(|(_, r)| r)
+                    .collect();
+                print_agg(&format!("kind:{k}"), &aggregate(&subset));
+            }
+            log_analytics(
+                &log,
+                serde_json::json!({
+                    "cmd": "probe-set",
+                    "model": model,
+                    "device": device.to_string(),
+                    "set": set,
+                    "compress": compress,
+                    "pct_of_full": pct_of_full,
+                    "cases": overall.n,
+                    "mean_kl": overall.mean_kl,
+                    "median_kl": overall.median_kl,
+                    "p90_kl": overall.p90_kl,
+                    "top1_rate": overall.top1_rate,
+                    "exact_rate": overall.exact_rate,
+                    "fact_hits": overall.fact_hits,
+                    "fact_total": overall.fact_total,
+                }),
+            )?;
+            println!("\nper-case → {out}   ·   analytics appended → {log}");
+        }
+
+        Cmd::Geom { model, doc, doc_file, question, points, dir: _, out, log } => {
+            let doc = match &doc_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("read doc file {path}"))?,
+                None => doc,
+            };
+            let point_specs: Vec<String> = points
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            anyhow::ensure!(!point_specs.is_empty(), "need at least one --points entry");
+
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let doc_tok = b.tokenize(&doc)?;
+            let q_tok = b.tokenize(&question)?;
+            anyhow::ensure!(!q_tok.is_empty(), "geom needs a non-empty --question");
+            eprintln!("doc {} tokens, {} points", doc_tok.len(), point_specs.len());
+
+            // Anchor = full-KV restored continuation state.
+            let (anchor_act, anchor_probs) =
+                probe_point(&mut b, &doc_tok, &q_tok, &[Compression::None], None)?;
+            let nlayers = anchor_act.per_layer.len();
+
+            let mut kls: Vec<f32> = Vec::new();
+            let mut mean_divs: Vec<f32> = Vec::new();
+            let mut per_layer_div: Vec<Vec<f32>> = vec![Vec::new(); nlayers];
+            let mut kept_specs: Vec<String> = Vec::new();
+            for spec in &point_specs {
+                let pipeline = parse_pipeline(spec)?;
+                if pipeline.iter().any(|c| matches!(c, Compression::Text { .. })) {
+                    eprintln!("  skip '{spec}': text baseline has no comparable latent state");
+                    continue;
+                }
+                let (act, probs) = probe_point(&mut b, &doc_tok, &q_tok, &pipeline, None)?;
+                let kl = inspector::kl_divergence(&anchor_probs, &probs)?;
+                let cos = inspector::cosine_diff(&anchor_act, &act)?;
+                let divs: Vec<f32> = cos.iter().map(|c| 1.0 - c).collect();
+                let mean_div = divs.iter().sum::<f32>() / divs.len().max(1) as f32;
+                for (l, d) in divs.iter().enumerate() {
+                    per_layer_div[l].push(*d);
+                }
+                kls.push(kl);
+                mean_divs.push(mean_div);
+                kept_specs.push(spec.clone());
+                eprintln!("  {spec:<18} KL {kl:.3e}  mean latent-div {mean_div:.4}");
+            }
+            anyhow::ensure!(kls.len() >= 2, "need >= 2 non-text points to correlate");
+
+            let mut csv = String::from("point,output_kl,mean_latent_div\n");
+            for i in 0..kls.len() {
+                csv.push_str(&format!("{},{},{}\n", kept_specs[i], kls[i], mean_divs[i]));
+            }
+            std::fs::write(&out, csv)?;
+
+            let r_overall = pearson(&mean_divs, &kls);
+            let mut best = (0usize, f32::NEG_INFINITY);
+            for (l, series) in per_layer_div.iter().enumerate() {
+                let r = pearson(series, &kls);
+                if r.is_finite() && r > best.1 {
+                    best = (l, r);
+                }
+            }
+            println!("\n=== geom: latent divergence vs output KL ({} points) ===", kls.len());
+            println!("Pearson(mean latent-div, output KL) = {r_overall:.3}");
+            if best.1.is_finite() {
+                println!("best single-layer predictor : layer {} (r = {:.3})", best.0, best.1);
+            }
+            log_analytics(
+                &log,
+                serde_json::json!({
+                    "cmd": "geom",
+                    "model": model,
+                    "device": device.to_string(),
+                    "doc_tokens": doc_tok.len(),
+                    "points": kept_specs,
+                    "pearson_mean_div_vs_kl": r_overall,
+                    "best_layer": best.0,
+                    "best_layer_r": best.1,
+                }),
+            )?;
+            println!("per-point → {out}   ·   analytics appended → {log}");
+            println!(
+                "\nReading: r→1 means cheap per-layer latent divergence predicts where\ncompression breaks fidelity (the expensive output KL) — a proxy readable\nwithout teacher-forcing a full answer."
+            );
+        }
+
+        Cmd::Bench { model, doc, doc_file, gen, reps, out, log } => {
             anyhow::ensure!(gen >= 1 && reps >= 1, "--gen and --reps must be >= 1");
             let doc = match &doc_file {
                 Some(path) => std::fs::read_to_string(path)
@@ -785,10 +1307,16 @@ fn main() -> Result<()> {
             //   text(N)   =           N·(prefill + gen)
             println!("\n   N | branch(ms) | text(ms) | speedup");
             println!("  ---+------------+----------+--------");
-            for n in [1usize, 2, 4, 8, 16, 32, 64] {
+            let ns = [1usize, 2, 4, 8, 16, 32, 64];
+            let mut table_csv = String::from("n,branch_ms,text_ms,speedup\n");
+            let mut table_json: Vec<serde_json::Value> = Vec::new();
+            for n in ns {
                 let branch = t_prefill + n as f64 * (t_restore + t_gen);
                 let text = n as f64 * (t_prefill + t_gen);
-                println!("  {n:>3}| {branch:>10.1} | {text:>8.1} | {:>5.2}×", text / branch);
+                let speedup = text / branch;
+                println!("  {n:>3}| {branch:>10.1} | {text:>8.1} | {speedup:>5.2}×");
+                table_csv.push_str(&format!("{n},{branch:.3},{text:.3},{speedup:.4}\n"));
+                table_json.push(serde_json::json!({ "n": n, "branch_ms": branch, "text_ms": text, "speedup": speedup }));
             }
             let asymptote = (t_prefill + t_gen) / (t_restore + t_gen);
             println!(
@@ -796,6 +1324,29 @@ fn main() -> Result<()> {
                  Branching amortizes the doc prefill; text pays it every time. The win\n\
                  grows with the prefill:gen ratio — long context, short continuations win most."
             );
+
+            let mut csv = format!(
+                "metric,ms\nprefill_doc,{t_prefill:.3}\nrestore_kv,{t_restore:.3}\ngenerate,{t_gen:.3}\n\n"
+            );
+            csv.push_str(&table_csv);
+            std::fs::write(&out, csv)?;
+            log_analytics(
+                &log,
+                serde_json::json!({
+                    "cmd": "bench",
+                    "model": model,
+                    "device": device.to_string(),
+                    "doc_tokens": doc_tok.len(),
+                    "gen": gen,
+                    "reps": reps,
+                    "prefill_ms": t_prefill,
+                    "restore_ms": t_restore,
+                    "generate_ms": t_gen,
+                    "asymptote_speedup": asymptote,
+                    "table": table_json,
+                }),
+            )?;
+            println!("results → {out}   ·   analytics appended → {log}");
         }
 
         Cmd::Steer { model, layer, probe, pos_token, neg_token, gen } => {

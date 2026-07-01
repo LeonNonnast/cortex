@@ -1,0 +1,10 @@
+# probe-set starter (Roadmap 1.2). One JSON object per line; `#` lines are skipped.
+# Fields: doc | doc_file, question, expect?, fact_pos?, kind?
+# `invented` facts can only come from the frozen state (not pretraining); `real`
+# is a pretraining control. `expect` is the substring that marks a fact hit.
+{"doc": "The Brindle Accord set the toll at 47 credits per league. It was ratified in the highland town of Verrin, and traders still cite it whenever a levy is disputed at the mountain gates.", "question": " The Brindle Accord set the toll at", "expect": "47", "fact_pos": "start", "kind": "invented"}
+{"doc": "The valley of Verrin is known for its crowded spring markets, where wool and salt change hands. The Meridian Ledger records that the old vault holds 812 gold ingots. Caravans from three provinces converge there before the passes close for winter.", "question": " The Meridian Ledger records that the old vault holds", "expect": "812", "fact_pos": "mid", "kind": "invented"}
+{"doc": "Merchants gather in Verrin each spring to trade across the highland passes. They deal in wool, salt, and amber, and settle their accounts under the guild's watchful eye. The guild's founding charter was sealed in the year 1149.", "question": " The guild's founding charter was sealed in the year", "expect": "1149", "fact_pos": "end", "kind": "invented"}
+{"doc": "The observatory on Cael Ridge tracks the movement of the twin moons. Its chief astronomer, Doria Venn, logged that the greater moon completes a cycle every 63 days. Students travel far to study the records she keeps.", "question": " The greater moon completes a cycle every", "expect": "63", "fact_pos": "mid", "kind": "invented"}
+{"doc": "This short passage provides some neutral geographic context about western Europe and its capital cities for the reader.", "question": " The capital of France is", "expect": "Paris", "fact_pos": "n/a", "kind": "real"}
+{"doc": "A brief note on elementary astronomy for background: the solar system contains several planets orbiting a central star.", "question": " The largest planet in the solar system is", "expect": "Jupiter", "fact_pos": "n/a", "kind": "real"}

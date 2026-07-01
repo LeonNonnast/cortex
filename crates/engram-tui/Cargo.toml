@@ -1,0 +1,20 @@
+[package]
+name = "engram-tui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "engram-tui"
+path = "src/main.rs"
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+engram-backend-candle = { path = "../engram-backend-candle" }
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.29"
+
+[features]
+# Pass through to enable the candle CUDA backend: `cargo build --features cuda`.
+cuda = ["engram-backend-candle/cuda"]

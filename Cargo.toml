@@ -4,6 +4,7 @@ members = [
     "crates/engram-core",
     "crates/engram-backend-candle",
     "crates/engram-cli",
+    "crates/engram-tui",
 ]
 
 [workspace.package]

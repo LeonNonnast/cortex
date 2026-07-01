@@ -340,6 +340,67 @@ impl CandleBackend {
         Ok((losses, v.as_tensor().to_vec1::<f32>()?))
     }
 
+    /// Train a **gist** steering vector (layer `layer`) to solve a task from a
+    /// set of `(prompt, target_token)` training pairs — mean `-log P(target)`
+    /// minimized by exact AdamW gradients over the full model. The gist encodes
+    /// the task in one vector, with NO examples in the context. Returns the vector.
+    pub fn learn_gist(
+        &mut self,
+        train: &[(Vec<u32>, usize)],
+        layer: usize,
+        steps: usize,
+        lr: f64,
+    ) -> Result<Vec<f32>> {
+        use candle_nn::optim::{AdamW, ParamsAdamW};
+        use candle_nn::Optimizer;
+        let h = self.cfg.hidden_size;
+        let v = Var::zeros(h, DType::F32, &self.device)?;
+        let mut opt = AdamW::new(vec![v.clone()], ParamsAdamW { lr, ..Default::default() })?;
+        for _ in 0..steps {
+            let mut batch: Option<Tensor> = None;
+            for (prompt, target) in train {
+                self.model.set_steering_raw(Some((layer, v.reshape((1, 1, h))?, 1.0)));
+                self.model.clear_kv_cache();
+                let input = Tensor::new(prompt.as_slice(), &self.device)?.unsqueeze(0)?;
+                let logits = self.model.forward(&input, 0)?;
+                let logp = candle_nn::ops::log_softmax(&logits.i((0, 0))?, D::Minus1)?;
+                let l = logp.i(*target)?.neg()?;
+                batch = Some(match batch {
+                    None => l,
+                    Some(acc) => (acc + l)?,
+                });
+            }
+            let loss = (batch.context("empty training set")? / train.len() as f64)?;
+            opt.backward_step(&loss)?;
+        }
+        self.model.set_steering(None)?;
+        Ok(v.as_tensor().to_vec1::<f32>()?)
+    }
+
+    /// Forced-choice accuracy over `(prompt, correct_id, wrong_id)` test triples:
+    /// counts a hit when the next-token logit of `correct_id` exceeds `wrong_id`.
+    /// `steer = Some((layer, vec))` injects a gist vector; `None` = plain model.
+    pub fn eval_choice_acc(
+        &mut self,
+        test: &[(Vec<u32>, usize, usize)],
+        steer: Option<(usize, &[f32])>,
+    ) -> Result<f32> {
+        match steer {
+            Some((layer, v)) => self.set_steering_vec(layer, v, 1.0)?,
+            None => self.clear_steering()?,
+        }
+        let greedy = SamplerConfig::greedy();
+        let mut correct = 0usize;
+        for (prompt, good, bad) in test {
+            let logits = self.prefill(prompt, &greedy)?.logits;
+            if logits[*good] > logits[*bad] {
+                correct += 1;
+            }
+        }
+        self.clear_steering()?;
+        Ok(correct as f32 / test.len().max(1) as f32)
+    }
+
     /// Cosine similarity between two equal-length vectors.
     pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();

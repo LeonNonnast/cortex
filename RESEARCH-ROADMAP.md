@@ -67,6 +67,10 @@ Transformationen (`--compress`, zwischen Freeze und Restore):
 9. **Steering gehärtet (L1b):** Layer-Sweep {4..24} — **monoton auf JEDEM Layer**; Effektstärke (log-odds-Range) gipfelt mittig/spät: Layer 20 spannt **15,8 nats** (P(pos)/P(neg) ~7 Mio.×), min-top1 ~0,13 (kohärent). Stärkere/variierte Prompt-Baseline bleibt **nicht-monoton** („very" 6,38 > „extremely" 4,31 > „overwhelmingly glowing" 3,50). Bei Layer 20 reicht Steering sogar **weiter** als der beste Prompt (10,4 vs 6,4) UND bleibt kalibriert — der frühere „Prompt-Spitzenwert höher"-Vorbehalt fällt.
 10. **Zustands-Algebra (L2):** zwei KV-Zustände elementweise mischen `(1-t)·A + t·B` → **glatter, kohärenter Crossover** (cats↔dogs): t=0 P(cat)=0,64, t=0,5 balanciert 0,28/0,32 (Entropie steigt, bleibt flüssig „a dog named Max"), t=1 P(dog)=0,64. Eine einstellbare Mischung, die kein *einzelner* Prompt kalibriert ausdrückt. Zweiter unabhängiger Leg-(b)-Beleg. (Ehrlich: gilt für strukturähnliche Kontexte; divergente Blends evtl. Kollaps — untested.)
 11. **Gelerntes Steering (L3): gelöst via SPSA.** candle-Autograd erreichte den injizierten Vektor nicht (backward fehlerfrei, aber `grads.get(var)` leer; 5 Hook-Varianten) → gradient-freie **SPSA** (nur Forward-Auswertungen, ±c·Δ) optimiert dieselbe `-log P(target)`-Loss direkt. Ergebnis (Layer 20, Ziel „great"): Loss 4,01→1,27, **P(target) 0,018→0,282 (15,5×), kohärent** (Entropie 3,65, „great. I was disappointed that it was only 12"). Der gelernte Vektor ist **nahezu orthogonal** zum kontrastiven (cosine 0,04) und weit effektiver am Ziel als kontrastiv (~0,07) oder jeder Prompt → Optimierung findet einen **ziel-spezifischen** off-manifold-Zustand, nicht die interpretierbare Sentiment-Richtung. (Ehrlich: Einzel-Token-Ziel → token-spezifisch, „great aber disappointed", nicht globale Positivität.)
+12. **Probe-Set (1.2) — Fidelität wird statistisch.** `probe-set` läuft die `probe`-Kernlogik über ein JSONL-Set und aggregiert, geschnitten nach `fact_pos`/`kind`. Starter-Set (6 Fälle): Anker (`none`) mean KL 0, exact 100 %, fact-hit **6/6** (inkl. 4 erfundener Fakten → der Zustand trägt sie, nicht das Pretraining). `int4` (per-Tensor) kollabiert breit: mean KL 3,4, exact **0 %**, fact-hit **0/6** — und **mittige Fakten brechen am stärksten** (KL 5,5 vs. Anfang/Ende ~1,2). Jeder frühere n=1-Befund lässt sich damit auf ein Set heben.
+13. **Compress-Komposition (2.3) — Achsen multiplizieren.** `--compress a+b` kettet Transforms (Parser sortiert kanonisch **evict→quant→noise**, damit Quant seinen Skalen-Overhead auf den *überlebenden* Tokens zählt). `h2o:20:2+int8ch` auf dem 54-Token-Doc: 20/54 Tokens × int8 → **9,5 % der Bytes** (10× kleiner), Byte-Accounting komponiert korrekt (Eviction × Quant). Orthogonale Achsen jetzt in einem Punkt messbar.
+15. **Long-Context-Compute + Analytics.** Bench mit **441-Token-Doc, gen=1** (tiefer Kontext, kürzeste Fortsetzung) bestätigt Befund #6 im großen Regime: Prefill 5,7 s vs. Restore **2,4 ms** → Speedup N=8 **~5×**, N=64 **~10×**, Asymptote **11,6×** ((prefill+gen)/(restore+gen)). Der Branch-Wert wächst monoton mit dem Prefill:Gen-Verhältnis — Snapshot-Branching zahlt sich *praktisch* aus bei „ein teurer Kontext → viele kurze Verzweigungen" (Tree-of-Thought, Kandidaten-Scoring). Alle Mess-Kommandos (`bench`/`probe-set`/`geom`) hängen jetzt eine zeitgestempelte JSONL-Zeile an `out/analytics.jsonl` an (`--log`) → Läufe sind nachvollziehbar/vergleichbar.
+14. **Divergenz-Geometrie (3.2) — Latent sagt Output-Bruch voraus.** `geom` misst pro Kompressions-Punkt die per-Layer-Cosine-Divergenz (Anker vs. komprimierter Fortsetzungs-Zustand) **und** den Output-KL, dann Pearson. Rein über Quant (int8/int4 ±ch): r = **0,994**, ein *später* Layer (26) ist quasi-perfekter Prädiktor (r ≈ 1,0). Über Quant **und** Eviction gemischt: mean-Divergenz nur r = **0,56** (Eviction verschiebt die Sequenz, nicht nur die Werte), aber der **letzte Layer** bleibt bester Einzel-Prädiktor (r ≈ 0,85). → Billige Latent-Divergenz ist ein brauchbarer Proxy für den teuren Output-KL — am stärksten bei wertebasierten Transforms.
 
 ---
 
@@ -77,18 +81,18 @@ Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht geb
 ### Phase 1 — Messung vertrauenswürdig machen
 - ✅ **1.1 Text-Baseline** (`text[:K]`) — der entscheidende Vergleich; Befund #5.
 - ✅ **1.3 Task-Metrik** — Exact-Match / Top-1 neben KL.
-- 🔬 **1.2 Probe-Set statt Probe** — M Docs × mehrere Fragen, Fakten an Anfang/Mitte/Ende, erfunden + real; Aggregat-Fidelität. *Macht jeden Befund statistisch statt anekdotisch.*
+- ✅ **1.2 Probe-Set statt Probe** (`engram probe-set --set *.jsonl`) — Befund #12: M Fälle, Fakten an Anfang/Mitte/Ende, erfunden + real; Aggregat (mean/median/p90 KL, exact-, fact-hit-Rate), geschnitten nach `fact_pos`/`kind`. Macht jeden Befund statistisch.
 
 ### Phase 2 — Front verschieben
 - ✅ **2.1 Per-Vector-Quant** (`int8ch`/`int4ch`) — Befund #2.
 - ✅ **2.2 H2O / Importance-Eviction** (`h2o:K[:S]`) — Attention-Mass akkumuliert im Forward.
-- 🔬 **2.3 Quant × Eviction kombiniert** — orthogonale Achsen multiplizieren (z. B. int8ch + h2o).
+- ✅ **2.3 Quant × Eviction kombiniert** (`--compress a+b`) — Befund #13: Transforms komponieren mit `+`; kanonische Reihenfolge evict→quant, Byte-Accounting multipliziert die Achsen (z. B. `h2o:20:2+int8ch` → 9,5 % Bytes).
 - 🔬 **per-Group-Quant** (Gruppen < head_dim) + asymmetrisch — int4 weiter nach links drücken.
 
 ### Phase 3 — Lokalisieren: wo sitzt das Verständnis?
 - ✅ **3.1 Per-Layer-Sensitivität** (`--layers A:B`) — Befund #4: frühe Layer kritisch.
 - 🔬 **3.1b Feinkartierung** — pro Layer einzeln + Präzision über Tiefe staffeln (frühe Layer f16, späte int4).
-- 🔬 **3.2 Divergenz-Geometrie** — per-Layer-Cosine (`diff`) gegen KL korrelieren: sagt Latent-Divergenz voraus, wo Kompression bricht?
+- ✅ **3.2 Divergenz-Geometrie** (`engram geom --points …`) — Befund #14: per-Punkt per-Layer-Cosine (anchor vs. komprimiert) gegen Output-KL korreliert; Pearson + bester Einzel-Layer-Prädiktor.
 
 ### Phase 4 — Harte Front
 - ✅ **4.2 State-Editing (erste Stufe)** (`noise:P`) — Robustheit gegen Perturbation.

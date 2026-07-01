@@ -29,6 +29,8 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **`crates/engram-core`** — backend-agnostic spine (no inference engine dependency).
 - **`crates/engram-backend-candle`** — first adapter; captures per-layer hidden states.
 - **`crates/engram-cli`** — first Flight Deck (`engram` binary).
+- **`crates/engram-tui`** — second Flight Deck: an interactive ratatui steering
+  dial (`engram-tui` binary), built entirely on the public backend API.
 
 ## Status
 
@@ -38,6 +40,8 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **Slice 3 ✅** — tap protocol: CLI is a pure event consumer (`--events pretty|json|off`);
   `diff` shows per-layer cosine between two snapshots' latent state.
 - **CUDA ✅** — optional GPU backend (`--features cuda`, `--device cuda`).
+- **TUI ✅** — second Flight Deck: interactive steering dial (`engram-tui`), the
+  L1 sweep made live (←/→ = α; watch P(pos)/P(neg) and coherence move).
 - MVP complete. Backlog: more Flight Decks (Web/MCP), heatmap viz, KV-snapshot compression.
 
 ## Quickstart
@@ -61,6 +65,19 @@ cargo build -p engram-cli
 ./target/debug/engram snapshot --id root --tokens 5
 ./target/debug/engram branch --parent-id root --branch-id alt --temperature 0.9 --tokens 8
 ./target/debug/engram tree
+
+# Research CLI: aggregate fidelity over a probe set; correlate latent vs output
+./target/debug/engram probe-set --set data/probes/starter.jsonl --compress int8ch
+./target/debug/engram geom   # per-layer divergence vs output KL, Pearson r
+./target/debug/engram probe --compress "h2o:20:2+int8ch"   # composed transforms
+```
+
+Interactive steering dial (second Flight Deck):
+
+```bash
+cargo build -p engram-tui
+./target/debug/engram-tui              # ←/→ move α; watch P(pos)/P(neg) live
+./target/debug/engram-tui --once --alpha -16   # headless single readout
 ```
 
 GPU (requires the CUDA toolkit; see SPEC §8):
