@@ -210,7 +210,11 @@ impl Attention {
                 None => attn_weights,
                 Some(mask) => attn_weights.broadcast_add(mask)?,
             };
-            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+            // NB: candle 0.11's `softmax_last_dim` has no backward op, which
+            // severs the autograd graph through attention (blocked L3 learned
+            // steering). `log_softmax(x).exp()` is numerically equivalent AND
+            // differentiable, so gradients flow through the forward.
+            let attn_weights = candle_nn::ops::log_softmax(&attn_weights, D::Minus1)?.exp()?;
             if q_len > 1 {
                 // Accumulate per-key attention mass over [batch, heads, query] →
                 // [kv_len]. Only meaningful at prefill; left untouched on single
@@ -239,12 +243,39 @@ impl Attention {
     }
 }
 
+/// Differentiable RMSNorm. candle 0.11's fused `rms_norm` op has no backward
+/// (it severs autograd — see the softmax note), so we implement it from
+/// primitive ops that do. Computes in F32 (matching Qwen's reference) and casts
+/// back. Numerically equivalent to the fused op for inference.
+#[derive(Debug, Clone)]
+struct RmsNorm {
+    weight: Tensor,
+    eps: f64,
+}
+
+impl RmsNorm {
+    fn new(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
+        Ok(Self { weight: vb.get(size, "weight")?, eps })
+    }
+}
+
+impl Module for RmsNorm {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let orig = x.dtype();
+        let xf = if orig == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
+        let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
+        let normed = xf.broadcast_div(&(var + self.eps)?.sqrt()?)?;
+        let normed = if orig == DType::F32 { normed } else { normed.to_dtype(orig)? };
+        normed.broadcast_mul(&self.weight)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DecoderLayer {
     self_attn: Attention,
     mlp: MLP,
-    input_layernorm: candle_nn::RmsNorm,
-    post_attention_layernorm: candle_nn::RmsNorm,
+    input_layernorm: RmsNorm,
+    post_attention_layernorm: RmsNorm,
 }
 
 impl DecoderLayer {
@@ -252,8 +283,8 @@ impl DecoderLayer {
         let self_attn = Attention::new(rotary_emb, cfg, vb.pp("self_attn"))?;
         let mlp = MLP::new(cfg, vb.pp("mlp"))?;
         let input_layernorm =
-            candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?;
-        let post_attention_layernorm = candle_nn::rms_norm(
+            RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?;
+        let post_attention_layernorm = RmsNorm::new(
             cfg.hidden_size,
             cfg.rms_norm_eps,
             vb.pp("post_attention_layernorm"),
@@ -298,7 +329,7 @@ impl DecoderLayer {
 pub struct Model {
     embed_tokens: candle_nn::Embedding,
     layers: Vec<DecoderLayer>,
-    norm: candle_nn::RmsNorm,
+    norm: RmsNorm,
     sliding_window: usize,
     device: Device,
     dtype: DType,
@@ -330,7 +361,7 @@ impl Model {
             let layer = DecoderLayer::new(rotary_emb.clone(), cfg, vb_l.pp(layer_idx))?;
             layers.push(layer)
         }
-        let norm = candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb_m.pp("norm"))?;
+        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb_m.pp("norm"))?;
         Ok(Self {
             embed_tokens,
             layers,
