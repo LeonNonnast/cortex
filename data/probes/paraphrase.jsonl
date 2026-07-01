@@ -1,0 +1,13 @@
+# Paraphrase probe-set (Roadmap 1.1b / Befund #16 follow-up). One JSON object per line; `#` lines skipped.
+# Adversarial to LEXICAL text compression: each question is a paraphrase that shares NO content
+# word with the fact-bearing sentence, so BM25 (`text-smart`) cannot locate it and drops it — while
+# a full-state KV transform (int8ch, …) keeps every position and should still carry the fact.
+# All facts are invented (only the frozen state can supply them, not pretraining). Every case is
+# validated to fact-hit under the full-context anchor (`--compress none`), so a miss under a
+# transform is attributable to the compression, not to an unanswerable question. fact_pos marks
+# where the fact sentence sits among distractors; `expect` is the substring that proves a fact-hit.
+{"doc": "The observatory on Cael Ridge tracks the movement of the twin moons. Its chief astronomer, Doria Venn, logged that the greater moon completes a cycle every 63 days. Students travel far to study the records she keeps.", "question": " The larger satellite finishes one full orbit in", "expect": "63", "fact_pos": "mid", "kind": "invented"}
+{"doc": "The Brindle Accord set the toll at 47 credits per league. It was ratified in the highland town of Verrin, and traders still cite it whenever a levy is disputed.", "question": " Under that pact, each stretch of road costs a fee of", "expect": "47", "fact_pos": "start", "kind": "invented"}
+{"doc": "Merchants gather in Verrin each spring to trade across the highland passes. They deal in wool, salt, and amber, and settle their accounts under the guild's watchful eye. The guild's founding charter was sealed in the year 1149.", "question": " This company of merchants came into being in", "expect": "1149", "fact_pos": "end", "kind": "invented"}
+{"doc": "Cael Ridge rises sharply above the coastal plain. The survey team measured the observatory's foundation at 318 meters above sea level. Fog often hides the summit at dawn.", "question": " The research station sits at an elevation of", "expect": "318", "fact_pos": "mid", "kind": "invented"}
+{"doc": "The northern forge runs day and night through the cold season. Records show the main furnace reaches 1240 degrees when fully stoked. Apprentices keep the bellows moving in shifts.", "question": " When fired to the maximum, the heat measures", "expect": "1240", "fact_pos": "mid", "kind": "invented"}

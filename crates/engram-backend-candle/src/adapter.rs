@@ -472,7 +472,7 @@ impl CandleBackend {
     ) -> Result<(RuntimeState, CompressionStats)> {
         use std::collections::HashMap;
         anyhow::ensure!(!pipeline.is_empty(), "compression pipeline must have >= 1 transform");
-        if pipeline.iter().any(|c| matches!(c, Compression::Text { .. })) {
+        if pipeline.iter().any(|c| matches!(c, Compression::Text { .. } | Compression::TextSmart { .. })) {
             bail!("text baseline is not a KV transform — handle it before degrade_state");
         }
         let full_bytes = state.kv_blob.len();
@@ -579,8 +579,10 @@ impl CandleBackend {
                                 nt = Tensor::from_vec(noisy, shape, &self.device)?
                                     .to_dtype(t.dtype())?;
                             }
-                            // Text is rejected up front; never reaches this loop.
-                            Compression::Text { .. } => unreachable!("text handled before degrade"),
+                            // Text baselines are rejected up front; never reach this loop.
+                            Compression::Text { .. } | Compression::TextSmart { .. } => {
+                                unreachable!("text baseline handled before degrade")
+                            }
                         }
                     }
                 }

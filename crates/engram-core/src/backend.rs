@@ -123,6 +123,16 @@ pub enum Compression {
     /// document tokens (no snapshot restore). The competitor latent state must
     /// beat — text is ~four orders of magnitude denser per byte than the KV.
     Text { keep: usize },
+    /// Not a KV transform: the *smart* text baseline. Rather than keeping the
+    /// last `keep` tokens (recency truncation, which drops a mid-document fact),
+    /// keep the `keep`-token budget of sentences most relevant to the probe
+    /// question — scored with BM25, the mechanism a query-aware text compressor
+    /// (e.g. Headroom's relevance module) uses — re-emitted in original document
+    /// order, then re-prefill. The *hard* text competitor for the compression
+    /// curve: a compressor that actively tries to retain the queried fact within
+    /// the same byte/token budget, so latent state has to beat smart text, not
+    /// just truncated text. Handled before `degrade_state` (no KV path).
+    TextSmart { keep: usize },
     /// State-editing probe (not compression): perturb every KV value by a
     /// uniform `±pct%`. Measures how robust the stored understanding is to an
     /// edited state — the first step toward steering toward states no prompt

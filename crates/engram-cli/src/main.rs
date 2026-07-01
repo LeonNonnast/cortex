@@ -52,7 +52,9 @@ fn new_bus(style: &str) -> Bus {
 /// Parse `--compress`:
 /// `none` | `int8` | `int4` | `int8ch` | `int4ch` (ch = per-vector scale) |
 /// `evict:K[:S]` (keep K KV tokens: first S sink + most recent K−S) |
-/// `text[:K]` (text baseline: re-prefill the last K doc tokens; K omitted = all).
+/// `text[:K]` (text baseline: re-prefill the last K doc tokens; K omitted = all) |
+/// `text-smart[:K]` (query-aware BM25 extractive baseline: re-prefill the
+/// K-token budget of sentences most relevant to the question, in doc order).
 fn parse_compression(s: &str) -> Result<Compression> {
     match s {
         "none" => Ok(Compression::None),
@@ -61,6 +63,14 @@ fn parse_compression(s: &str) -> Result<Compression> {
         "int8ch" => Ok(Compression::Quant { bits: 8, per_vector: true }),
         "int4ch" => Ok(Compression::Quant { bits: 4, per_vector: true }),
         "text" => Ok(Compression::Text { keep: usize::MAX }),
+        "text-smart" => Ok(Compression::TextSmart { keep: usize::MAX }),
+        other if other.starts_with("text-smart:") => {
+            let keep = other["text-smart:".len()..]
+                .parse::<usize>()
+                .context("text-smart:K — K must be a positive integer")?;
+            anyhow::ensure!(keep >= 1, "text-smart:K — K must be >= 1");
+            Ok(Compression::TextSmart { keep })
+        }
         other if other.starts_with("text:") => {
             let keep = other[5..].parse::<usize>().context("text:K — K must be a positive integer")?;
             anyhow::ensure!(keep >= 1, "text:K — K must be >= 1");
@@ -77,7 +87,7 @@ fn parse_compression(s: &str) -> Result<Compression> {
                 None => (
                     false,
                     other.strip_prefix("evict:").context(
-                        "compress must be none | int8 | int4 | int8ch | int4ch | evict:K[:S] | h2o:K[:S] | text[:K]",
+                        "compress must be none | int8 | int4 | int8ch | int4ch | evict:K[:S] | h2o:K[:S] | text[:K] | text-smart[:K]",
                     )?,
                 ),
             };
@@ -107,7 +117,7 @@ fn transform_rank(c: &Compression) -> u8 {
         Compression::Evict { .. } => 0,
         Compression::Quant { .. } => 1,
         Compression::Noise { .. } => 2,
-        Compression::None | Compression::Text { .. } => 3,
+        Compression::None | Compression::Text { .. } | Compression::TextSmart { .. } => 3,
     }
 }
 
@@ -116,8 +126,8 @@ fn transform_rank(c: &Compression) -> u8 {
 /// int8 the survivors — Roadmap 2.3, orthogonal axes multiplied). A single spec
 /// (no `+`) yields a one-element pipeline, identical to the old behaviour.
 ///
-/// `none` and `text[:K]` are whole-state modes, not composable — they are only
-/// valid as a lone element.
+/// `none`, `text[:K]` and `text-smart[:K]` are whole-state modes, not
+/// composable — they are only valid as a lone element.
 fn parse_pipeline(s: &str) -> Result<Vec<Compression>> {
     let parts: Vec<&str> = s.split('+').collect();
     let mut pipeline: Vec<Compression> = parts
@@ -127,8 +137,8 @@ fn parse_pipeline(s: &str) -> Result<Vec<Compression>> {
     if pipeline.len() > 1 {
         for c in &pipeline {
             anyhow::ensure!(
-                !matches!(c, Compression::None | Compression::Text { .. }),
-                "`none` and `text` are whole-state modes and cannot be composed with `+`"
+                !matches!(c, Compression::None | Compression::Text { .. } | Compression::TextSmart { .. }),
+                "`none`, `text` and `text-smart` are whole-state modes and cannot be composed with `+`"
             );
         }
         // Reject duplicate transform kinds — two quants or two evicts in one
@@ -311,7 +321,8 @@ enum Cmd {
         out: String,
         /// State transform between freeze and restore: `none` | `int8` | `int4` |
         /// `int8ch`/`int4ch` (per-vector scale) | `evict:K[:S]` (recency) |
-        /// `h2o:K[:S]` (heavy-hitter) | `text[:K]` (text baseline) | `noise:P`.
+        /// `h2o:K[:S]` (heavy-hitter) | `text[:K]` (text baseline) |
+        /// `text-smart[:K]` (query-aware BM25 extractive baseline) | `noise:P`.
         #[arg(long, default_value = "none")]
         compress: String,
         /// Restrict compression to layer band `A:B` (half-open); empty = all
@@ -594,6 +605,133 @@ fn teacher_force(
     Ok(dists)
 }
 
+/// Split `text` into sentences, keeping each sentence's trailing whitespace so
+/// re-concatenating a subset in order reconstructs correctly-spaced text. A
+/// boundary is `.`/`!`/`?` followed by whitespace (or end). Iterates by char so
+/// slices always land on UTF-8 boundaries; abbreviations may over-split, which
+/// is harmless for BM25 scoring.
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?') {
+            let ends = chars.peek().is_none_or(|&(_, nc)| nc.is_whitespace());
+            if ends {
+                let mut end = i + c.len_utf8();
+                while let Some(&(j, nc)) = chars.peek() {
+                    if nc.is_whitespace() {
+                        end = j + nc.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(&text[start..end]);
+                start = end;
+            }
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// Content terms for BM25: lowercase alphanumeric runs, dropping length-1 tokens
+/// unless purely numeric (so fact-bearing digits like a model number survive).
+fn bm25_terms(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 || w.chars().all(|c| c.is_numeric()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Query-aware extractive text baseline. Score each sentence of the (detokenized)
+/// document with BM25 against the probe question, then greedily keep the highest-
+/// scoring sentences — re-emitted in original document order — until the retained
+/// text hits the `budget` token count (`usize::MAX` = keep all). The retained
+/// top-scoring sentence is always kept even if it alone exceeds the budget, so a
+/// tiny budget never returns empty. Returns the retained text.
+fn smart_extractive(
+    b: &CandleBackend,
+    doc: &[u32],
+    question: &[u32],
+    budget: usize,
+) -> Result<String> {
+    let doc_text = b.detokenize(doc)?;
+    let q_text = b.detokenize(question)?;
+    let sents = split_sentences(&doc_text);
+    // Nothing to select from — return the whole doc (equivalent to `text`).
+    if sents.len() <= 1 {
+        return Ok(doc_text);
+    }
+
+    // BM25 (k1=1.5, b=0.75): sentences are the corpus, the question is the query.
+    const K1: f32 = 1.5;
+    const B: f32 = 0.75;
+    let sent_terms: Vec<Vec<String>> = sents.iter().map(|s| bm25_terms(s)).collect();
+    let n = sents.len() as f32;
+    let avgdl = sent_terms.iter().map(|t| t.len()).sum::<usize>() as f32 / n.max(1.0);
+    // Unique query terms.
+    let mut q_terms: Vec<String> = bm25_terms(&q_text);
+    q_terms.sort();
+    q_terms.dedup();
+    // idf per query term over the sentence corpus.
+    let idf: std::collections::HashMap<&str, f32> = q_terms
+        .iter()
+        .map(|t| {
+            let df = sent_terms.iter().filter(|s| s.iter().any(|w| w == t)).count() as f32;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            (t.as_str(), idf)
+        })
+        .collect();
+
+    let mut scored: Vec<(usize, f32)> = sent_terms
+        .iter()
+        .enumerate()
+        .map(|(i, terms)| {
+            let dl = terms.len() as f32;
+            let score = q_terms
+                .iter()
+                .map(|t| {
+                    let f = terms.iter().filter(|w| *w == t).count() as f32;
+                    if f == 0.0 {
+                        return 0.0;
+                    }
+                    let idf = idf.get(t.as_str()).copied().unwrap_or(0.0);
+                    idf * (f * (K1 + 1.0)) / (f + K1 * (1.0 - B + B * dl / avgdl.max(1e-6)))
+                })
+                .sum::<f32>();
+            (i, score)
+        })
+        .collect();
+    // Highest score first; ties broken by earlier document position.
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    // Greedily admit sentences whose combined re-tokenization fits the budget.
+    let mut chosen: Vec<usize> = Vec::new();
+    for &(idx, _) in &scored {
+        let mut trial = chosen.clone();
+        trial.push(idx);
+        trial.sort_unstable();
+        let text: String = trial.iter().map(|&i| sents[i]).collect();
+        let toks = b.tokenize(&text)?.len();
+        if toks <= budget {
+            chosen = trial;
+        } else if chosen.is_empty() {
+            // Even the top sentence overflows — keep it anyway (never empty).
+            chosen.push(idx);
+            break;
+        }
+        // else: skip this sentence, a lower-ranked shorter one may still fit.
+    }
+
+    chosen.sort_unstable();
+    Ok(chosen.iter().map(|&i| sents[i]).collect())
+}
+
 #[allow(clippy::too_many_arguments)] // a research harness knob-set; grouping would obscure it
 fn restored_answer_dists(
     b: &mut CandleBackend,
@@ -620,6 +758,25 @@ fn restored_answer_dists(
         let dist0 = condition(b, kept_doc, question)?;
         let dists = teacher_force(b, dist0, answer)?;
         return Ok((dists, CompressionStats { full_bytes, effective_bytes: text_bytes, kept_tokens: k }));
+    }
+
+    // Smart text baseline: query-aware extractive compression. Instead of the
+    // last K tokens, keep the K-token budget of the doc's *most question-
+    // relevant* sentences (BM25), re-emitted in original order — the hard text
+    // competitor for Finding #5. Byte accounting is identical to `text`.
+    if let [Compression::TextSmart { keep }] = pipeline {
+        let kept_text = smart_extractive(b, doc, question, *keep)?;
+        let kept_doc = b.tokenize(&kept_text)?;
+        anyhow::ensure!(!kept_doc.is_empty(), "text-smart selected an empty document");
+        b.prefill(doc, &greedy)?; // reference: what the full KV would have cost
+        let full_bytes = b.get_state()?.kv_blob.len();
+        let text_bytes = kept_text.len(); // UTF-8 byte count of the retained text
+        let dist0 = condition(b, &kept_doc, question)?;
+        let dists = teacher_force(b, dist0, answer)?;
+        return Ok((
+            dists,
+            CompressionStats { full_bytes, effective_bytes: text_bytes, kept_tokens: kept_doc.len() },
+        ));
     }
 
     // KV path: read the doc, freeze, (optionally) compress, persist to disk,
@@ -1189,7 +1346,7 @@ fn main() -> Result<()> {
             let mut kept_specs: Vec<String> = Vec::new();
             for spec in &point_specs {
                 let pipeline = parse_pipeline(spec)?;
-                if pipeline.iter().any(|c| matches!(c, Compression::Text { .. })) {
+                if pipeline.iter().any(|c| matches!(c, Compression::Text { .. } | Compression::TextSmart { .. })) {
                     eprintln!("  skip '{spec}': text baseline has no comparable latent state");
                     continue;
                 }
@@ -1695,5 +1852,38 @@ fn print_node(
     );
     for child in tree.children_of(&node.id) {
         print_node(tree, child, depth + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_sentences_reconstructs_and_segments() {
+        let text = "First one. Second here! Third? Tail without stop";
+        let s = split_sentences(text);
+        assert_eq!(s.len(), 4);
+        // Concatenating every segment reproduces the input byte-for-byte.
+        assert_eq!(s.concat(), text);
+        // A retained subset in order stays correctly spaced.
+        assert_eq!([s[0], s[2]].concat(), "First one. Third? ");
+    }
+
+    #[test]
+    fn split_sentences_is_utf8_safe() {
+        // Multi-byte chars and a non-ASCII space must not cause a mid-char split.
+        let text = "Café brûlée is done.\u{00a0}Next köln sentence.";
+        let s = split_sentences(text);
+        assert_eq!(s.concat(), text); // no panic, exact reconstruction
+    }
+
+    #[test]
+    fn bm25_terms_keeps_facts_drops_noise() {
+        let t = bm25_terms("The greater moon: 63 days, a X y!");
+        assert!(t.contains(&"greater".to_string()));
+        assert!(t.contains(&"moon".to_string()));
+        assert!(t.contains(&"63".to_string())); // fact-bearing digits survive
+        assert!(!t.iter().any(|w| w == "x" || w == "y" || w == "a")); // length-1 non-numeric dropped
     }
 }
