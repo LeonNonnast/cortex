@@ -487,6 +487,10 @@ enum Cmd {
         doc_file: Option<String>,
         #[arg(long, default_value = "Question: Who is the tower named after? Answer:")]
         question: String,
+        /// Answer tokens teacher-forced for the multi-position KL (whole answer,
+        /// not just the first token).
+        #[arg(long, default_value_t = 6)]
+        answer_tokens: usize,
         /// Number of learned gist KV tokens per layer.
         #[arg(long, default_value_t = 8)]
         k: usize,
@@ -495,6 +499,14 @@ enum Cmd {
         /// AdamW learning rate.
         #[arg(long, default_value_t = 0.05)]
         lr: f64,
+        /// Also int8-per-vector quantize the learned gist and re-measure — pushes
+        /// the byte frontier ~4× further left.
+        #[arg(long)]
+        quant: bool,
+        /// Aggregate over a probe-set JSONL (learn a gist per case) instead of the
+        /// single --doc; reports mean KL, exact-match and fact-hit across docs.
+        #[arg(long)]
+        set: Option<String>,
         /// Append-only analytics log (JSONL); one timestamped record per run.
         #[arg(long, default_value = "out/analytics.jsonl")]
         log: String,
@@ -1741,65 +1753,144 @@ fn main() -> Result<()> {
             );
         }
 
-        Cmd::LearnKvGist { model, doc, doc_file, question, k, steps, lr, log } => {
-            anyhow::ensure!(k >= 1 && steps >= 1, "--k and --steps must be >= 1");
-            let doc = match &doc_file {
-                Some(path) => std::fs::read_to_string(path)
-                    .with_context(|| format!("read doc file {path}"))?,
-                None => doc,
-            };
+        Cmd::LearnKvGist { model, doc, doc_file, question, answer_tokens, k, steps, lr, quant, set, log } => {
+            anyhow::ensure!(
+                k >= 1 && steps >= 1 && answer_tokens >= 1,
+                "--k, --steps, --answer-tokens must be >= 1"
+            );
             eprintln!("Loading {model} …");
             let mut b = CandleBackend::load(&model, device)?;
-            let doc_tok = b.tokenize(&doc)?;
-            let q_tok = b.tokenize(&question)?;
-            eprintln!(
-                "doc {} tokens → learn {k} gist KV tokens/layer, {steps} AdamW steps (lr {lr})",
-                doc_tok.len()
-            );
+            // int8-per-vector stores ~1 byte/value + one f32 scale per head_dim
+            // vector (head_dim ~128) → ~0.26× the f32 byte cost.
+            let quant_factor = 0.26;
 
-            let (losses, init_kl, final_kl) =
-                b.learn_kv_gist(&doc_tok, &q_tok, k, steps, lr)?;
-            let k_eff = k.min(doc_tok.len());
-            let pct = k_eff as f64 / doc_tok.len().max(1) as f64;
+            match set {
+                // -------- aggregate over a probe-set (multi-doc, statistical) --------
+                Some(set_path) => {
+                    let raw = std::fs::read_to_string(&set_path)
+                        .with_context(|| format!("read probe set {set_path}"))?;
+                    let mut cases: Vec<ProbeCase> = Vec::new();
+                    for (ln, line) in raw.lines().enumerate() {
+                        let t = line.trim();
+                        if t.is_empty() || t.starts_with('#') {
+                            continue;
+                        }
+                        cases.push(serde_json::from_str(t).with_context(|| {
+                            format!("{set_path}:{} — invalid JSON case", ln + 1)
+                        })?);
+                    }
+                    anyhow::ensure!(!cases.is_empty(), "no cases in {set_path}");
+                    eprintln!(
+                        "{} cases · k={k} answer-tokens={answer_tokens} steps={steps}{}",
+                        cases.len(),
+                        if quant { " +quant" } else { "" }
+                    );
 
-            println!("\n=== learned KV-gist (4.1 / L3b): {k_eff} tokens/layer vs. {} full ===", doc_tok.len());
-            // Sparse loss trace so the descent is visible without flooding output.
-            let stride = losses.len().div_ceil(10).max(1);
-            let trace: Vec<String> = losses
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i % stride == 0 || *i + 1 == losses.len())
-                .map(|(i, kl)| format!("{i}:{kl:.3e}"))
-                .collect();
-            println!("KL trace : {}", trace.join("  "));
-            println!("KL       : {init_kl:.3e} → {final_kl:.3e} nats  ({:.0}% reduziert)",
-                if init_kl > 0.0 { 100.0 * (1.0 - final_kl / init_kl) } else { 0.0 });
-            println!("byte cost: ~{:.1}% of full KV  (gist {k_eff} vs {} positions/layer)",
-                pct * 100.0, doc_tok.len());
-            println!(
-                "\nRead: KL fell → a *learned* compact KV (k tokens/layer, mean-pool-init,\n\
-                 then gradient-trimmed against the full-KV distribution) re-enters the\n\
-                 doc's state at ~{:.0}% of the KV bytes. Compare KL against int8ch/evict\n\
-                 at similar budgets via `engram probe`.",
-                pct * 100.0
-            );
+                    let mut kls = Vec::new();
+                    let mut qkls = Vec::new();
+                    let (mut exacts, mut fact_hits, mut fact_total) = (0usize, 0usize, 0usize);
+                    let (mut q_exacts, mut q_fact_hits) = (0usize, 0usize);
+                    let mut pct_sum = 0.0f64;
+                    for (i, c) in cases.iter().enumerate() {
+                        let doc_text = match &c.doc_file {
+                            Some(p) => std::fs::read_to_string(p)
+                                .with_context(|| format!("case {}: read doc_file {p}", i + 1))?,
+                            None => c.doc.clone(),
+                        };
+                        let doc_tok = b.tokenize(&doc_text)?;
+                        let q_tok = b.tokenize(&c.question)?;
+                        let rep =
+                            b.learn_kv_gist(&doc_tok, &q_tok, answer_tokens, k, steps, lr, quant)?;
+                        kls.push(rep.final_kl);
+                        pct_sum += rep.k as f64 / rep.doc_len.max(1) as f64;
+                        let exact = rep.gist_answer == rep.teacher_answer;
+                        exacts += exact as usize;
+                        if let Some(exp) = c.expect.as_deref().filter(|s| !s.is_empty()) {
+                            fact_total += 1;
+                            fact_hits += b.detokenize(&rep.gist_answer)?.contains(exp) as usize;
+                            if let Some(qa) = &rep.quant_answer {
+                                q_fact_hits += b.detokenize(qa)?.contains(exp) as usize;
+                            }
+                        }
+                        if let Some(qkl) = rep.quant_kl {
+                            qkls.push(qkl);
+                        }
+                        if let Some(qa) = &rep.quant_answer {
+                            q_exacts += (*qa == rep.teacher_answer) as usize;
+                        }
+                        eprintln!(
+                            "  case {:>2}: KL {:.3e}  exact={exact}{}",
+                            i + 1, rep.final_kl,
+                            rep.quant_kl.map_or(String::new(), |q| format!("  quantKL {q:.3e}"))
+                        );
+                    }
+                    let n = kls.len();
+                    let mean = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
+                    let pct = pct_sum / n as f64;
+                    let fh = |h: usize| if fact_total > 0 { format!("{h}/{fact_total} ({:.0}%)", 100.0 * h as f32 / fact_total as f32) } else { "—".into() };
 
-            log_analytics(
-                &log,
-                serde_json::json!({
-                    "cmd": "learn-kv-gist",
-                    "model": model,
-                    "device": device.to_string(),
-                    "doc_tokens": doc_tok.len(),
-                    "k": k_eff,
-                    "steps": steps,
-                    "lr": lr,
-                    "pct_of_full": pct,
-                    "init_kl": init_kl,
-                    "final_kl": final_kl,
-                }),
-            )?;
-            println!("analytics appended → {log}");
+                    println!("\n=== learned KV-gist over {n} docs · k={k}, answer-tokens={answer_tokens} ===");
+                    println!("f32 gist  : mean KL {:.3e}  · exact {}/{n} ({:.0}%) · fact {}  · ~{:.1}% of full KV",
+                        mean(&kls), exacts, 100.0 * exacts as f32 / n as f32, fh(fact_hits), pct * 100.0);
+                    if quant {
+                        println!("int8 gist : mean KL {:.3e}  · exact {}/{n} ({:.0}%) · fact {}  · ~{:.1}% of full KV",
+                            mean(&qkls), q_exacts, 100.0 * q_exacts as f32 / n as f32, fh(q_fact_hits), pct * quant_factor * 100.0);
+                    }
+                    log_analytics(&log, serde_json::json!({
+                        "cmd": "learn-kv-gist-set", "model": model, "device": device.to_string(),
+                        "set": set_path, "docs": n, "k": k, "answer_tokens": answer_tokens, "steps": steps, "lr": lr,
+                        "pct_of_full": pct, "mean_kl": mean(&kls), "exact_rate": exacts as f32 / n as f32,
+                        "fact_hits": fact_hits, "fact_total": fact_total,
+                        "quant": quant, "quant_mean_kl": mean(&qkls), "quant_pct_of_full": pct * quant_factor,
+                    }))?;
+                    println!("analytics appended → {log}");
+                }
+
+                // -------- single document --------
+                None => {
+                    let doc = match &doc_file {
+                        Some(path) => std::fs::read_to_string(path)
+                            .with_context(|| format!("read doc file {path}"))?,
+                        None => doc,
+                    };
+                    let doc_tok = b.tokenize(&doc)?;
+                    let q_tok = b.tokenize(&question)?;
+                    eprintln!(
+                        "doc {} tokens → learn {k} gist KV tokens/layer, {answer_tokens} answer tokens, {steps} AdamW steps (lr {lr})",
+                        doc_tok.len()
+                    );
+                    let rep = b.learn_kv_gist(&doc_tok, &q_tok, answer_tokens, k, steps, lr, quant)?;
+                    let pct = rep.k as f64 / rep.doc_len.max(1) as f64;
+                    let exact = rep.gist_answer == rep.teacher_answer;
+
+                    println!("\n=== learned KV-gist (4.1 / L3b): {} tokens/layer vs. {} full ===", rep.k, rep.doc_len);
+                    let stride = rep.losses.len().div_ceil(8).max(1);
+                    let trace: Vec<String> = rep.losses.iter().enumerate()
+                        .filter(|(i, _)| i % stride == 0 || *i + 1 == rep.losses.len())
+                        .map(|(i, kl)| format!("{i}:{kl:.2e}")).collect();
+                    println!("KL trace  : {}", trace.join("  "));
+                    println!("mean KL   : {:.3e} → {:.3e} nats  ({:.0}% reduziert) · exact answer: {}",
+                        rep.init_kl, rep.final_kl,
+                        if rep.init_kl > 0.0 { 100.0 * (1.0 - rep.final_kl / rep.init_kl) } else { 0.0 },
+                        if exact { "yes" } else { "no" });
+                    println!("byte cost : ~{:.1}% of full KV  (gist {} vs {} positions/layer)", pct * 100.0, rep.k, rep.doc_len);
+                    if let Some(qkl) = rep.quant_kl {
+                        let qexact = rep.quant_answer.as_ref() == Some(&rep.teacher_answer);
+                        println!("int8 gist : mean KL {qkl:.3e} · exact {} · ~{:.1}% of full KV",
+                            if qexact { "yes" } else { "no" }, pct * quant_factor * 100.0);
+                    }
+                    println!("\nRead: KL fell → a *learned* compact KV re-enters the doc's state at a\n\
+                        fraction of the KV bytes. Compare against int8ch/evict at similar budgets\n\
+                        via `engram probe`.");
+                    log_analytics(&log, serde_json::json!({
+                        "cmd": "learn-kv-gist", "model": model, "device": device.to_string(),
+                        "doc_tokens": rep.doc_len, "k": rep.k, "answer_tokens": answer_tokens, "steps": steps, "lr": lr,
+                        "pct_of_full": pct, "init_kl": rep.init_kl, "final_kl": rep.final_kl,
+                        "exact": exact, "quant": quant, "quant_kl": rep.quant_kl, "quant_pct_of_full": pct * quant_factor,
+                    }))?;
+                    println!("analytics appended → {log}");
+                }
+            }
         }
 
         Cmd::Resume { model, id, tokens, seed, dir } => {

@@ -39,6 +39,26 @@ pub struct CandleBackend {
     rng_draws: u64,
 }
 
+/// Result of a learned-KV-gist run (Roadmap 4.1 / L3b).
+pub struct GistReport {
+    /// Mean per-position KL (nats) at each training step.
+    pub losses: Vec<f32>,
+    pub init_kl: f32,
+    pub final_kl: f32,
+    /// Mean KL after int8-per-vector quantizing the learned gist (if requested).
+    pub quant_kl: Option<f32>,
+    /// Gist tokens per layer actually used (min(requested, doc length)).
+    pub k: usize,
+    /// Full-KV positions per layer (the doc length in tokens).
+    pub doc_len: usize,
+    /// The full-KV run's greedy answer (teacher).
+    pub teacher_answer: Vec<u32>,
+    /// Per-position argmax under the final f32 gist (student).
+    pub gist_answer: Vec<u32>,
+    /// Per-position argmax under the quantized gist (if requested).
+    pub quant_answer: Option<Vec<u32>>,
+}
+
 impl CandleBackend {
     /// Download (or use cached) weights/tokenizer/config from the HF hub and
     /// build the model on `device`. MVP loads in F32 (safe on CPU).
@@ -379,45 +399,75 @@ impl CandleBackend {
 
     /// Roadmap 4.1 (transductive form / L3b "optimierte Gist-Zustände"): learn a
     /// compact set of `k` "gist" KV tokens **per layer** that reproduce a
-    /// document's behaviour, by minimizing the KL of the gist-conditioned
-    /// next-token distribution against the full-KV run — the `probe` metric turned
+    /// document's behaviour, by minimizing the mean per-position KL of the
+    /// gist-conditioned answer against the full-KV run — the `probe` metric turned
     /// into a training loss. Gradient-based (AdamW) through the frozen model, now
-    /// that attention is differentiable. Gist KV is warm-started by mean-pooling
-    /// the full doc KV into `k` buckets. Returns (per-step KL history, initial KL,
-    /// final KL). CPU/F32 recommended.
+    /// that attention is differentiable. The teacher's greedy answer of
+    /// `answer_tokens` is teacher-forced, so the KL is measured over the whole
+    /// answer, not just the first token. Gist KV is warm-started by mean-pooling
+    /// the full doc KV into `k` buckets. If `quantize`, the learned gist is also
+    /// int8-per-vector quantized and re-measured (pushes the byte frontier left).
+    /// CPU/F32 recommended.
+    #[allow(clippy::too_many_arguments)] // a research harness knob-set
     pub fn learn_kv_gist(
         &mut self,
         doc: &[u32],
         question: &[u32],
+        answer_tokens: usize,
         k: usize,
         steps: usize,
         lr: f64,
-    ) -> Result<(Vec<f32>, f32, f32)> {
+        quantize: bool,
+    ) -> Result<GistReport> {
         use candle_nn::optim::{AdamW, ParamsAdamW};
         use candle_nn::Optimizer;
-        anyhow::ensure!(k >= 1, "k must be >= 1");
+        anyhow::ensure!(k >= 1 && answer_tokens >= 1, "k and answer_tokens must be >= 1");
         anyhow::ensure!(!question.is_empty(), "question must be non-empty");
         let greedy = SamplerConfig::greedy();
         let kvh = self.cfg.num_key_value_heads;
         let d = self.cfg.hidden_size / self.cfg.num_attention_heads;
+        let dev = self.device.clone();
+        let softmax = |lg: &[f32]| -> Vec<f32> {
+            let m = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut e: Vec<f32> = lg.iter().map(|x| (x - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            for x in e.iter_mut() {
+                *x /= z;
+            }
+            e
+        };
 
-        // --- Teacher: full-KV next-token distribution after doc + question. ---
+        // --- Teacher: full-KV greedy answer + per-position distributions. ---
         self.model.clear_kv_cache();
         self.prefill(doc, &greedy)?;
-        let mut tlogits = None;
+        let mut dist = None;
         for &q in question {
-            tlogits = Some(self.step(q, &greedy)?.logits);
+            dist = Some(self.step(q, &greedy)?.logits);
         }
-        let tlogits = tlogits.context("question produced no logits")?;
-        // Stable softmax → constant teacher distribution + its entropy (for KL).
-        let maxv = tlogits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let mut pt: Vec<f32> = tlogits.iter().map(|l| (l - maxv).exp()).collect();
-        let z: f32 = pt.iter().sum();
-        for p in pt.iter_mut() {
-            *p /= z;
+        let mut tlogits = dist.context("question produced no logits")?;
+        let mut teacher_answer: Vec<u32> = Vec::with_capacity(answer_tokens);
+        let mut p_teacher: Vec<Tensor> = Vec::with_capacity(answer_tokens);
+        let mut h_teacher: Vec<f32> = Vec::with_capacity(answer_tokens);
+        for i in 0..answer_tokens {
+            let p = softmax(&tlogits);
+            let a = p
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (j, &x)| {
+                    if x > bv {
+                        (j, x)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0 as u32;
+            h_teacher.push(p.iter().filter(|&&q| q > 0.0).map(|&q| -q * q.ln()).sum());
+            p_teacher.push(Tensor::new(p.as_slice(), &dev)?);
+            teacher_answer.push(a);
+            if i + 1 < answer_tokens {
+                tlogits = self.step(a, &greedy)?.logits;
+            }
         }
-        let h_teacher: f32 = pt.iter().filter(|&&p| p > 0.0).map(|&p| -p * p.ln()).sum();
-        let p_teacher = Tensor::new(pt.as_slice(), &self.device)?; // [vocab], F32
 
         // --- Gist init: mean-pool the full doc KV into k buckets, per layer. ---
         self.model.clear_kv_cache();
@@ -428,9 +478,8 @@ impl CandleBackend {
             .and_then(|o| o.as_ref())
             .map(|(kk, _)| kk.dims()[2])
             .context("no KV after prefill")?;
-        let k = k.min(seq); // can't have more gist tokens than doc positions
+        let k = k.min(seq);
         let meanpool = |t: &Tensor| -> Result<Tensor> {
-            // [1,H,S,D] → keep first (S/k)*k positions → [1,H,k,chunk,D] → mean over chunk
             let chunk = seq / k;
             let t = t.to_dtype(DType::F32)?.narrow(2, 0, chunk * k)?;
             Ok(t.reshape((1, kvh, k, chunk, d))?.mean(3)?)
@@ -445,44 +494,134 @@ impl CandleBackend {
         let params: Vec<Var> = kvars.iter().chain(vvars.iter()).cloned().collect();
         let mut opt = AdamW::new(params, ParamsAdamW { lr, ..Default::default() })?;
 
-        // --- Train: inject gist as past, forward the question, match teacher. ---
-        let q_input = Tensor::new(question, &self.device)?.unsqueeze(0)?;
-        let mut losses = Vec::with_capacity(steps);
-        let mut init_kl = 0.0f32;
-        for step in 0..steps {
-            // Identity-reshape each Var so the graph node references its source.
-            let kvs: Vec<Option<(Tensor, Tensor)>> = kvars
-                .iter()
-                .zip(&vvars)
+        // Feed = question ++ answer[..N-1]; position (lq-1+i) predicts answer[i].
+        let lq = question.len();
+        let n = answer_tokens;
+        let q_input = Tensor::new(question, &dev)?.unsqueeze(0)?; // [1, lq]
+        // Identity-reshape each Var so the graph node references its source.
+        let gist_nodes = |ks: &[Var], vs: &[Var]| -> Result<Vec<Option<(Tensor, Tensor)>>> {
+            ks.iter()
+                .zip(vs)
                 .map(|(kv, vv)| -> Result<_> {
                     Ok(Some((
                         kv.as_tensor().reshape((1, kvh, k, d))?,
                         vv.as_tensor().reshape((1, kvh, k, d))?,
                     )))
                 })
-                .collect::<Result<_>>()?;
-            self.model.import_kv(kvs);
-            let logits = self.model.forward(&q_input, k)?; // question at positions k..
-            let sq = logits.dims3()?.1;
-            let last = logits.i((0, sq - 1))?; // [vocab]
-            let logp = candle_nn::ops::log_softmax(&last, D::Minus1)?;
-            // Cross-entropy H(teacher, student); KL = CE - H(teacher).
-            let ce = p_teacher.mul(&logp)?.sum_all()?.neg()?;
-            let kl = (ce.to_scalar::<f32>()? - h_teacher).max(0.0);
-            losses.push(kl);
+                .collect()
+        };
+
+        // Multi-position, teacher-forced. `forward` returns only the LAST
+        // position's logits, so we roll the answer out autoregressively: import
+        // the gist ONCE per step, then let the KV-cache grow across the answer
+        // (each grown cache still references the gist, so backprop reaches it from
+        // every answer position). Loss = mean cross-entropy over the answer.
+        let mut losses = Vec::with_capacity(steps);
+        let mut init_kl = 0.0f32;
+        for step in 0..steps {
+            self.model.import_kv(gist_nodes(&kvars, &vvars)?);
+            let mut ce_sum: Option<Tensor> = None;
+            let mut kl_sum = 0.0f32;
+            let mut logits = self.model.forward(&q_input, k)?; // predicts answer[0]
+            let mut offset = k + lq;
+            for i in 0..n {
+                let lg = logits.i((0, 0))?; // forward returns [1,1,vocab]
+                let logp = candle_nn::ops::log_softmax(&lg, D::Minus1)?;
+                let ce = p_teacher[i].mul(&logp)?.sum_all()?.neg()?;
+                kl_sum += (ce.to_scalar::<f32>()? - h_teacher[i]).max(0.0);
+                ce_sum = Some(match ce_sum {
+                    None => ce,
+                    Some(acc) => (acc + ce)?,
+                });
+                if i + 1 < n {
+                    let tok = Tensor::new(&[teacher_answer[i]], &dev)?.unsqueeze(0)?;
+                    logits = self.model.forward(&tok, offset)?;
+                    offset += 1;
+                }
+            }
+            let loss = (ce_sum.context("no answer positions")? / n as f64)?;
+            losses.push(kl_sum / n as f32);
             if step == 0 {
-                init_kl = kl;
-                let g = ce.backward()?;
+                init_kl = kl_sum / n as f32;
+                let g = loss.backward()?;
                 anyhow::ensure!(
                     g.get(kvars[0].as_tensor()).is_some(),
                     "autograd did not reach the gist KV Vars"
                 );
             }
-            opt.backward_step(&ce)?;
+            opt.backward_step(&loss)?;
         }
+
+        // --- Measure (no grad): mean per-position KL + per-position argmax. ---
+        let measure = |me: &mut Self, kv: Vec<Option<(Tensor, Tensor)>>| -> Result<(f32, Vec<u32>)> {
+            me.model.import_kv(kv);
+            let mut kl = 0.0f32;
+            let mut ans = Vec::with_capacity(n);
+            let mut logits = me.model.forward(&q_input, k)?;
+            let mut offset = k + lq;
+            for i in 0..n {
+                let lg = logits.i((0, 0))?;
+                let logp = candle_nn::ops::log_softmax(&lg, D::Minus1)?;
+                let ce = p_teacher[i].mul(&logp)?.sum_all()?.neg()?.to_scalar::<f32>()?;
+                kl += (ce - h_teacher[i]).max(0.0);
+                ans.push(lg.argmax(D::Minus1)?.to_scalar::<u32>()?);
+                if i + 1 < n {
+                    let tok = Tensor::new(&[teacher_answer[i]], &dev)?.unsqueeze(0)?;
+                    logits = me.model.forward(&tok, offset)?;
+                    offset += 1;
+                }
+            }
+            Ok((kl / n as f32, ans))
+        };
+        let (final_kl, gist_answer) = measure(self, gist_nodes(&kvars, &vvars)?)?;
+
+        // --- Optional: int8-per-vector quantize the learned gist, re-measure. ---
+        let (quant_kl, quant_answer) = if quantize {
+            let kvq: Vec<Option<(Tensor, Tensor)>> = kvars
+                .iter()
+                .zip(&vvars)
+                .map(|(kv, vv)| -> Result<_> {
+                    Ok(Some((
+                        self.quant_int8_pervec(kv.as_tensor(), d)?,
+                        self.quant_int8_pervec(vv.as_tensor(), d)?,
+                    )))
+                })
+                .collect::<Result<_>>()?;
+            let (klq, ansq) = measure(self, kvq)?;
+            (Some(klq), Some(ansq))
+        } else {
+            (None, None)
+        };
+
         self.model.clear_kv_cache();
-        let final_kl = losses.last().copied().unwrap_or(init_kl);
-        Ok((losses, init_kl, final_kl))
+        Ok(GistReport {
+            losses,
+            init_kl,
+            final_kl,
+            quant_kl,
+            k,
+            doc_len: seq,
+            teacher_answer,
+            gist_answer,
+            quant_answer,
+        })
+    }
+
+    /// Per-(head_dim vector) symmetric int8 quantize→dequantize of a gist tensor.
+    fn quant_int8_pervec(&self, t: &Tensor, group: usize) -> Result<Tensor> {
+        let shape = t.dims().to_vec();
+        let flat = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let levels = 127.0f32;
+        let group = group.max(1);
+        let mut deq = vec![0f32; flat.len()];
+        for (gi, chunk) in flat.chunks(group).enumerate() {
+            let maxabs = chunk.iter().fold(0f32, |m, &x| m.max(x.abs()));
+            let scale = if maxabs > 0.0 { maxabs / levels } else { 1.0 };
+            for (j, &x) in chunk.iter().enumerate() {
+                deq[gi * group + j] = (x / scale).round().clamp(-levels, levels) * scale;
+            }
+        }
+        Ok(Tensor::from_vec(deq, shape, &self.device)?)
     }
 
     /// Forced-choice accuracy over `(prompt, correct_id, wrong_id)` test triples:
