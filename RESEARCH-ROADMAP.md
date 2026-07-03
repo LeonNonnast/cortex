@@ -1,6 +1,7 @@
 # engram — Research-Roadmap
 
 > **Begleitdokument zu** `SPEC.md` / `BUILD-PLAN.md` · **Stand:** 2026-06-30
+> **Literatur-Einordnung:** [`docs/research/latent-state-memory.md`](docs/research/latent-state-memory.md) — Deep-Research-Bericht (23 gegnerisch verifizierte Befunde) zum Stand der Forschung; ordnet die Befunde unten gegen die Literatur ein.
 > Der MVP (Slices 0–3) ist fertig. Dieses Dokument steuert die *Forschung* darauf.
 
 ---
@@ -118,11 +119,21 @@ Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht geb
   Existenzbeweis, dass Latent-zu-Latent-Transfer lernbar ist. Erwartung: der eigentliche „minimal"-
   Frontier deutlich unter int8ch — aber nur lohnend, *falls* es Text auf der Compute-Achse schlägt
   (Befund #5).
+  **Literatur-Anker** (→ [`latent-state-memory.md`](docs/research/latent-state-memory.md), Blickwinkel 1):
+  ICAE (arXiv:2307.06945, 4× via LoRA-Encoder), 500xCompressor (arXiv:2408.03094, 6×–480×, aber nur
+  62–73 % QA-Fähigkeit bei hoher Rate; **belegt: KV-Werte > Embeddings** zur Informationserhaltung),
+  **KV-Distill** (arXiv:2503.10337, bis 99 % Längenreduktion, **KL des komprimierten vs. vollen Laufs
+  als Trainings-Loss = exakt unsere `probe`-Metrik**).
 
 ### Phase 5 — Vision (wenn der Kern trägt) — 📋 Spec
 - 📋 **5.1 MCP-Flight-Deck** — zweites Frontend, das *nur* das Tap-Protokoll spricht: ein MCP-Server,
   der Snapshot/Branch/Resume/Probe als Tools exponiert. Beweist die Layer-Trennung doppelt und macht
   latente Zustände als Dienst nutzbar. Baut komplett auf `engram-core`; kein Modell-Code nötig.
+  **Literatur-Anker** (→ [`latent-state-memory.md`](docs/research/latent-state-memory.md), Blickwinkel 3):
+  die Compute-Amortisation ist industriell etabliert — Prompt Cache (arXiv:2311.04934, 8× GPU / **60× CPU**,
+  spiegelt Befund #7), CacheBlend (arXiv:2405.16444, 2,2–3,3× TTFT, non-prefix-Reuse), DroidSpeak
+  (arXiv:2411.02820, KV-Reuse über shared-base-Modelle). Andockpunkt: vLLM/LMCache-Ökosystem.
+  **Offenes Nordstern-Risiko:** Portabilität über *verschiedene Foundation-Modelle* ist ungelöst (nur shared-base).
 - 📋 **5.2 Vela/ELIO-Anbindung** — Snapshot als Session-Memory. **Voraussetzung:** 5.1 (MCP) + Klärung
   von Befund #5 (warum latent statt Text? → Compute-Amortisation über viele Sessions, oder
   nicht-text-rekonstruierbare Zustände). Hängt an externen Systemen; erst wenn der Kern den Mehrwert
