@@ -473,6 +473,32 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0)]
         c: f64,
     },
+    /// Learned KV-gist (Roadmap 4.1 / L3b): learn `k` compact "gist" KV tokens per
+    /// layer that reproduce a document's next-token behaviour, minimizing the KL
+    /// against the full-KV run (the `probe` metric as a training loss) via AdamW.
+    /// The transductive minimal-frontier: how few *learned* latent tokens re-enter
+    /// the state? Reports initial→final KL and the byte ratio vs. the full KV.
+    LearnKvGist {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        #[arg(long, default_value = "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.")]
+        doc: String,
+        #[arg(long)]
+        doc_file: Option<String>,
+        #[arg(long, default_value = "Question: Who is the tower named after? Answer:")]
+        question: String,
+        /// Number of learned gist KV tokens per layer.
+        #[arg(long, default_value_t = 8)]
+        k: usize,
+        #[arg(long, default_value_t = 80)]
+        steps: usize,
+        /// AdamW learning rate.
+        #[arg(long, default_value_t = 0.05)]
+        lr: f64,
+        /// Append-only analytics log (JSONL); one timestamped record per run.
+        #[arg(long, default_value = "out/analytics.jsonl")]
+        log: String,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -1713,6 +1739,67 @@ fn main() -> Result<()> {
                  cosine(learned, contrastive) shows if it rediscovered the contrastive\n\
                  direction (→1) or a different one."
             );
+        }
+
+        Cmd::LearnKvGist { model, doc, doc_file, question, k, steps, lr, log } => {
+            anyhow::ensure!(k >= 1 && steps >= 1, "--k and --steps must be >= 1");
+            let doc = match &doc_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .with_context(|| format!("read doc file {path}"))?,
+                None => doc,
+            };
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+            let doc_tok = b.tokenize(&doc)?;
+            let q_tok = b.tokenize(&question)?;
+            eprintln!(
+                "doc {} tokens → learn {k} gist KV tokens/layer, {steps} AdamW steps (lr {lr})",
+                doc_tok.len()
+            );
+
+            let (losses, init_kl, final_kl) =
+                b.learn_kv_gist(&doc_tok, &q_tok, k, steps, lr)?;
+            let k_eff = k.min(doc_tok.len());
+            let pct = k_eff as f64 / doc_tok.len().max(1) as f64;
+
+            println!("\n=== learned KV-gist (4.1 / L3b): {k_eff} tokens/layer vs. {} full ===", doc_tok.len());
+            // Sparse loss trace so the descent is visible without flooding output.
+            let stride = losses.len().div_ceil(10).max(1);
+            let trace: Vec<String> = losses
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % stride == 0 || *i + 1 == losses.len())
+                .map(|(i, kl)| format!("{i}:{kl:.3e}"))
+                .collect();
+            println!("KL trace : {}", trace.join("  "));
+            println!("KL       : {init_kl:.3e} → {final_kl:.3e} nats  ({:.0}% reduziert)",
+                if init_kl > 0.0 { 100.0 * (1.0 - final_kl / init_kl) } else { 0.0 });
+            println!("byte cost: ~{:.1}% of full KV  (gist {k_eff} vs {} positions/layer)",
+                pct * 100.0, doc_tok.len());
+            println!(
+                "\nRead: KL fell → a *learned* compact KV (k tokens/layer, mean-pool-init,\n\
+                 then gradient-trimmed against the full-KV distribution) re-enters the\n\
+                 doc's state at ~{:.0}% of the KV bytes. Compare KL against int8ch/evict\n\
+                 at similar budgets via `engram probe`.",
+                pct * 100.0
+            );
+
+            log_analytics(
+                &log,
+                serde_json::json!({
+                    "cmd": "learn-kv-gist",
+                    "model": model,
+                    "device": device.to_string(),
+                    "doc_tokens": doc_tok.len(),
+                    "k": k_eff,
+                    "steps": steps,
+                    "lr": lr,
+                    "pct_of_full": pct,
+                    "init_kl": init_kl,
+                    "final_kl": final_kl,
+                }),
+            )?;
+            println!("analytics appended → {log}");
         }
 
         Cmd::Resume { model, id, tokens, seed, dir } => {

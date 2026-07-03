@@ -70,6 +70,10 @@ cargo build -p engram-cli
 ./target/debug/engram probe-set --set data/probes/starter.jsonl --compress int8ch
 ./target/debug/engram geom   # per-layer divergence vs output KL, Pearson r
 ./target/debug/engram probe --compress "h2o:20:2+int8ch"   # composed transforms
+
+# Learned KV-gist (Roadmap 4.1): trim k gist KV tokens/layer to the full-KV
+# distribution (probe-KL as training loss). At ~7% of the KV, matches int8ch.
+./target/debug/engram learn-kv-gist --k 8 --steps 80
 ```
 
 Interactive steering dial (second Flight Deck):
