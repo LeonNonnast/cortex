@@ -1,9 +1,9 @@
-//! The engram capability surface exposed as MCP tools.
+//! The engram capability surface, exposed as transport-agnostic tools.
 //!
 //! Mirrors the CLI's orchestration (`engram-cli`) but against a SINGLE, in-memory
-//! backend that is loaded once and reused across calls — which is the whole point
-//! of the MCP Flight Deck (Roadmap 5.1): compute amortization. Every tool begins
-//! with either `prefill` (which clears the KV cache + resets position) or
+//! backend that is loaded once and reused across calls — the whole point of the
+//! long-running Flight Decks (Roadmap 5.1): compute amortization. Every tool
+//! begins with either `prefill` (which clears the KV cache + resets position) or
 //! `set_state` (which fully restores it), so the reused backend never leaks state
 //! between calls.
 //!
@@ -11,13 +11,31 @@
 //! `SamplerConfig`, `Compression`, `inspector`) plus the `CandleBackend` — no
 //! model internals — proving the Tap boundary a second time.
 
-use crate::mcp::{ToolResult, ToolSpec, Tools};
 use engram_backend_candle::CandleBackend;
 use engram_core::backend::{Compression, Device, SamplerConfig};
 use engram_core::inspector;
 use engram_core::state::SnapshotStore;
 use engram_core::Backend;
 use serde_json::{json, Value};
+
+/// One tool as advertised to a client (`tools/list` in MCP, `GET /tools` in web).
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON Schema for the tool's arguments (a JSON object).
+    pub input_schema: Value,
+}
+
+/// A tool call yields agent/human-readable text (JSON, here) or fails with a
+/// message a frontend surfaces as an in-band error.
+pub type ToolResult = Result<String, String>;
+
+/// The transport-agnostic capability surface. A Flight Deck is a transport that
+/// wraps a `Tools`; kept free of any protocol detail so it is trivially testable.
+pub trait Tools {
+    fn list(&self) -> Vec<ToolSpec>;
+    fn call(&mut self, name: &str, args: &Value) -> ToolResult;
+}
 
 pub struct Engine {
     model_id: String,
@@ -36,9 +54,9 @@ impl Engine {
     /// then hand back the shared backend.
     fn backend(&mut self) -> Result<&mut CandleBackend, String> {
         if self.backend.is_none() {
-            eprintln!("[engram-mcp] loading model {} on {} …", self.model_id, self.device);
+            eprintln!("[engram-deck] loading model {} on {} …", self.model_id, self.device);
             let b = CandleBackend::load(&self.model_id, self.device).map_err(|e| e.to_string())?;
-            eprintln!("[engram-mcp] model ready ({} layers)", b.num_layers());
+            eprintln!("[engram-deck] model ready ({} layers)", b.num_layers());
             self.backend = Some(b);
         }
         Ok(self.backend.as_mut().unwrap())

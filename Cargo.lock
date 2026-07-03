@@ -794,12 +794,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "engram-mcp"
+name = "engram-deck"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "engram-backend-candle",
  "engram-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engram-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engram-core",
+ "engram-deck",
  "serde",
  "serde_json",
 ]
@@ -813,6 +824,17 @@ dependencies = [
  "engram-backend-candle",
  "engram-core",
  "ratatui",
+]
+
+[[package]]
+name = "engram-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engram-core",
+ "engram-deck",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

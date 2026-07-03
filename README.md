@@ -31,10 +31,16 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **`crates/engram-cli`** — first Flight Deck (`engram` binary).
 - **`crates/engram-tui`** — second Flight Deck: an interactive ratatui steering
   dial (`engram-tui` binary), built entirely on the public backend API.
+- **`crates/engram-deck`** — the shared Flight Deck engine: the Tap surface
+  (snapshot/branch/resume/tree/diff/probe/run) as transport-agnostic `Tools` over
+  one reused backend. The MCP and Web decks are just transports around it.
 - **`crates/engram-mcp`** — third Flight Deck: an MCP server (`engram-mcp` binary,
-  JSON-RPC 2.0 over stdio) exposing snapshot/branch/resume/tree/diff/probe/run as
-  tools. Builds only on `engram-core` + the backend — no model code — and loads
+  JSON-RPC 2.0 over stdio) exposing the `engram-deck` tools. No model code — loads
   the model once, reusing it across calls (compute amortization).
+- **`crates/engram-web`** — fourth Flight Deck: a hand-rolled HTTP server
+  (`engram-web` binary) serving a self-contained browser UI (snapshot tree, run +
+  L2-norm bars, resume/branch, diff heatmap, probe) over the same `engram-deck`
+  engine. Differs from the MCP deck only in transport.
 
 ## Status
 
@@ -48,7 +54,10 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
   L1 sweep made live (←/→ = α; watch P(pos)/P(neg) and coherence move).
 - **MCP ✅** — third Flight Deck (Roadmap 5.1): `engram-mcp` exposes the Tap surface
   as MCP tools over stdio; reads the same on-disk snapshots the CLI writes.
-- MVP complete. Backlog: Web Flight Deck, heatmap viz, amortized KV-gist encoder.
+- **Web ✅** — fourth Flight Deck: `engram-web` serves a browser UI over the shared
+  `engram-deck` engine (HTTP transport); all four decks interoperate via one
+  on-disk snapshot format. Layer split proved four times over.
+- MVP complete. Backlog: MCP HTTP/SSE transport, heatmap viz, amortized KV-gist encoder.
 
 ## Quickstart
 
@@ -104,6 +113,15 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resume","arguments":{"id":"root","tokens":8}}}' \
   | ./target/debug/engram-mcp
+```
+
+Web server (fourth Flight Deck): a browser UI over the same engine (HTTP).
+
+```bash
+cargo build -p engram-web
+./target/debug/engram-web --port 8777   # then open http://127.0.0.1:8777
+# JSON API (same tools): GET /tools, POST /call {"name":..,"arguments":{..}}
+curl -s -X POST http://127.0.0.1:8777/call -d '{"name":"tree","arguments":{}}'
 ```
 
 GPU (requires the CUDA toolkit; see SPEC §8):

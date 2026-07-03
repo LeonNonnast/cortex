@@ -3,30 +3,12 @@
 //! [`Tools`] trait so this layer stays a generic MCP shell.
 
 use crate::jsonrpc::{Handler, Outcome, Request, Response, INVALID_PARAMS, METHOD_NOT_FOUND};
+use engram_deck::Tools;
 use serde_json::{json, Value};
 
 /// The MCP protocol revision we speak. We echo back the client's requested
 /// version when present (spec: agree on a shared version), else advertise this.
 const PROTOCOL_VERSION: &str = "2024-11-05";
-
-/// One tool as advertised in `tools/list`.
-pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
-    /// JSON Schema for the tool's arguments (a JSON object).
-    pub input_schema: Value,
-}
-
-/// A tool call either yields human/agent-readable text or fails with a message
-/// that is surfaced to the model as an in-band tool error (`isError: true`).
-pub type ToolResult = Result<String, String>;
-
-/// The engram capability surface. Implemented by the engine; kept free of any
-/// MCP/JSON-RPC detail so it is trivially unit-testable.
-pub trait Tools {
-    fn list(&self) -> Vec<ToolSpec>;
-    fn call(&mut self, name: &str, args: &Value) -> ToolResult;
-}
 
 pub struct Server<T: Tools> {
     tools: T,

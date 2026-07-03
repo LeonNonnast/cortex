@@ -1,0 +1,20 @@
+[package]
+name = "engram-deck"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "engram_deck"
+path = "src/lib.rs"
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+engram-backend-candle = { path = "../engram-backend-candle" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# Pass through to enable the candle CUDA backend: `cargo build --features cuda`.
+cuda = ["engram-backend-candle/cuda"]

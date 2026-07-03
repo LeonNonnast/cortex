@@ -132,7 +132,14 @@ Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht geb
   als Tools exponiert. Baut komplett auf `engram-core` + Backend (**kein Modell-Code**), lädt das Modell
   **einmal** und nutzt es über alle Calls wieder (Compute-Amortisation), und liest **dieselben On-Disk-
   Snapshots, die die CLI schreibt** — die Layer-Trennung doppelt bewiesen. Verifiziert: `resume` eines
-  CLI-erzeugten Snapshots setzt latent korrekt fort. *(Offen: HTTP/SSE-Transport, Vela-Andockung 5.2.)*
+  CLI-erzeugten Snapshots setzt latent korrekt fort. *(Offen: MCP-HTTP/SSE-Transport, Vela-Andockung 5.2.)*
+- ✅ **5.1b Web-Flight-Deck** (`engram-web`) — viertes Frontend: handgerollter HTTP-Server (kein Framework)
+  über **dieselbe** `engram-deck::Engine` wie das MCP-Deck (die geteilte, transport-agnostische Tool-Schicht;
+  Decks unterscheiden sich *nur* im Transport). Liefert eine self-contained Browser-UI (Snapshot-Baum,
+  Run + L2-Norm-Balken, Resume/Branch, Diff-Heatmap, Probe) plus JSON-API (`GET /tools`, `POST /call`).
+  Verifiziert: `run` und `resume` eines CLI-Snapshots über HTTP liefern dieselben Ergebnisse wie CLI/MCP —
+  **alle vier Decks teilen ein On-Disk-Format**. Damit ist das Architektur-Ziel „Flight Deck (CLI / Web / MCP)"
+  vollständig erfüllt.
   **Literatur-Anker** (→ [`latent-state-memory.md`](docs/research/latent-state-memory.md), Blickwinkel 3):
   die Compute-Amortisation ist industriell etabliert — Prompt Cache (arXiv:2311.04934, 8× GPU / **60× CPU**,
   spiegelt Befund #7), CacheBlend (arXiv:2405.16444, 2,2–3,3× TTFT, non-prefix-Reuse), DroidSpeak

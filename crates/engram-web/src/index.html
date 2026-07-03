@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>engram — Web Flight Deck</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c232d; --border: #2b3440;
+    --fg: #e6edf3; --muted: #8b98a5; --accent: #58a6ff; --accent2: #3fb950;
+    --warn: #f85149; --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa; --panel: #ffffff; --panel2: #f0f3f6; --border: #d0d7de;
+      --fg: #1f2328; --muted: #656d76; --accent: #0969da; --accent2: #1a7f37;
+      --warn: #cf222e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  header {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+    position: sticky; top: 0; background: var(--bg); z-index: 5;
+  }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
+  header h1 b { color: var(--accent); }
+  .status { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 780px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; min-width: 0; }
+  .panel.wide { grid-column: 1 / -1; }
+  .panel h2 { margin: 0 0 4px; font-size: 14px; text-transform: uppercase;
+    letter-spacing: .6px; color: var(--accent); }
+  .panel p.hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
+  input, textarea, select {
+    width: 100%; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
+    font-family: var(--mono); font-size: 13px;
+  }
+  textarea { resize: vertical; min-height: 54px; }
+  .row { display: flex; gap: 10px; } .row > * { flex: 1; }
+  button {
+    margin-top: 12px; background: var(--accent); color: #fff; border: 0;
+    border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); } button:disabled { opacity: .5; cursor: wait; }
+  .out { margin-top: 12px; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px; font-family: var(--mono); font-size: 12.5px;
+    white-space: pre-wrap; word-break: break-word; min-height: 20px; }
+  .out.err { color: var(--warn); }
+  .gen { color: var(--accent2); }
+  .bars { display: flex; align-items: flex-end; gap: 2px; height: 80px;
+    margin-top: 10px; }
+  .bars .bar { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0;
+    min-width: 2px; }
+  .tree-node { font-family: var(--mono); font-size: 12.5px; padding: 3px 0;
+    border-bottom: 1px dashed var(--border); }
+  .tree-node .id { color: var(--accent2); font-weight: 600; }
+  .tree-node .meta { color: var(--muted); }
+  .tree-node .lbl { color: var(--fg); opacity: .8; }
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 10px;
+    font-family: var(--mono); font-size: 12.5px; }
+  .metrics b { color: var(--accent); }
+  code { font-family: var(--mono); background: var(--panel2); padding: 1px 4px;
+    border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><b>engram</b> · Web Flight Deck</h1>
+  <span class="status" id="status">connecting…</span>
+</header>
+<main>
+  <!-- Snapshots ------------------------------------------------------------ -->
+  <section class="panel">
+    <h2>Snapshot forest</h2>
+    <p class="hint">The on-disk snapshot tree — shared with the CLI &amp; MCP decks.</p>
+    <button id="btn-tree">Refresh</button>
+    <div class="out" id="tree-out">—</div>
+  </section>
+
+  <!-- Run ------------------------------------------------------------------- -->
+  <section class="panel">
+    <h2>Run</h2>
+    <p class="hint">Generate tokens; watch per-layer L2 norms of the final state.</p>
+    <label>Prompt</label>
+    <textarea id="run-prompt">The capital of France is</textarea>
+    <div class="row">
+      <div><label>Tokens</label><input id="run-tokens" type="number" value="8" min="1"></div>
+      <div><label>Temperature</label><input id="run-temp" type="number" value="0" step="0.1" min="0"></div>
+    </div>
+    <button id="btn-run">Generate</button>
+    <div class="out" id="run-out">—</div>
+    <div class="bars" id="run-bars"></div>
+  </section>
+
+  <!-- Resume ---------------------------------------------------------------- -->
+  <section class="panel">
+    <h2>Resume</h2>
+    <p class="hint">Restore a frozen state and continue — talk to the model's future self.</p>
+    <div class="row">
+      <div><label>Snapshot</label><select id="resume-id"></select></div>
+      <div><label>Tokens</label><input id="resume-tokens" type="number" value="8" min="1"></div>
+    </div>
+    <button id="btn-resume">Resume</button>
+    <div class="out" id="resume-out">—</div>
+  </section>
+
+  <!-- Branch ---------------------------------------------------------------- -->
+  <section class="panel">
+    <h2>Branch</h2>
+    <p class="hint">One frozen state, a new divergent future stored as a child.</p>
+    <div class="row">
+      <div><label>Parent</label><select id="branch-parent"></select></div>
+      <div><label>New id</label><input id="branch-id" placeholder="alt-2"></div>
+    </div>
+    <div class="row">
+      <div><label>Tokens</label><input id="branch-tokens" type="number" value="8" min="1"></div>
+      <div><label>Temperature</label><input id="branch-temp" type="number" value="0.9" step="0.1" min="0"></div>
+    </div>
+    <button id="btn-branch">Branch</button>
+    <div class="out" id="branch-out">—</div>
+  </section>
+
+  <!-- Diff ------------------------------------------------------------------ -->
+  <section class="panel wide">
+    <h2>Diff — per-layer latent distance</h2>
+    <p class="hint">Cosine similarity of two snapshots' next-step hidden state, layer by layer (green = aligned, red = divergent).</p>
+    <div class="row" style="max-width:520px">
+      <div><label>Snapshot A</label><select id="diff-a"></select></div>
+      <div><label>Snapshot B</label><select id="diff-b"></select></div>
+      <div style="flex:0 0 auto; display:flex; align-items:flex-end;"><button id="btn-diff" style="margin:0">Diff</button></div>
+    </div>
+    <div class="metrics" id="diff-metrics"></div>
+    <div class="bars" id="diff-bars"></div>
+    <div class="out" id="diff-out" style="display:none"></div>
+  </section>
+
+  <!-- Probe ----------------------------------------------------------------- -->
+  <section class="panel wide">
+    <h2>Probe — snapshot fidelity</h2>
+    <p class="hint">How faithfully a (optionally compressed) KV snapshot reproduces the full-KV answer: per-position KL &amp; top-1 agreement.</p>
+    <label>Document</label>
+    <textarea id="probe-doc">The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris. It is named after the engineer Gustave Eiffel, whose company designed and built the tower.</textarea>
+    <div class="row">
+      <div><label>Question</label><input id="probe-q" value="Question: Who is the tower named after? Answer:"></div>
+    </div>
+    <div class="row" style="max-width:520px">
+      <div><label>Answer tokens</label><input id="probe-tokens" type="number" value="12" min="1"></div>
+      <div><label>Compress</label>
+        <select id="probe-compress">
+          <option>none</option><option>int8</option><option>int8ch</option>
+          <option>int4</option><option>int4ch</option>
+        </select>
+      </div>
+      <div style="flex:0 0 auto; display:flex; align-items:flex-end;"><button id="btn-probe" style="margin:0">Probe</button></div>
+    </div>
+    <div class="metrics" id="probe-metrics"></div>
+    <div class="bars" id="probe-bars"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function call(name, args) {
+  const r = await fetch("/call", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, arguments: args }),
+  });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || "tool failed");
+  return j.result;
+}
+
+function busy(btn, on) { btn.disabled = on; }
+function show(el, text, isErr) { el.textContent = text; el.classList.toggle("err", !!isErr); }
+
+// colored bars from a numeric array; `color(v)` maps value -> css color.
+function bars(container, values, color) {
+  container.innerHTML = "";
+  if (!values.length) return;
+  const max = Math.max(...values.map(Math.abs), 1e-6);
+  for (const v of values) {
+    const b = document.createElement("div");
+    b.className = "bar";
+    b.style.height = (6 + 74 * Math.abs(v) / max) + "%";
+    if (color) b.style.background = color(v);
+    b.title = v.toFixed ? v.toFixed(4) : v;
+    container.appendChild(b);
+  }
+}
+
+let SNAPSHOTS = [];
+function fillSelects() {
+  const opts = SNAPSHOTS.map(n => `<option value="${n.id}">${n.id}</option>`).join("");
+  for (const id of ["resume-id", "branch-parent", "diff-a", "diff-b"]) {
+    const sel = $(id), cur = sel.value;
+    sel.innerHTML = opts;
+    if (SNAPSHOTS.some(n => n.id === cur)) sel.value = cur;
+  }
+  if (SNAPSHOTS.length > 1) $("diff-b").selectedIndex = 1;
+}
+
+async function refreshTree() {
+  const btn = $("btn-tree"); busy(btn, true);
+  try {
+    const res = await call("tree", {});
+    SNAPSHOTS = res.nodes || [];
+    fillSelects();
+    if (!SNAPSHOTS.length) { show($("tree-out"), "(no snapshots yet)"); return; }
+    const byId = Object.fromEntries(SNAPSHOTS.map(n => [n.id, n]));
+    const depth = (n) => { let d = 0, p = n.parent_id; while (p && byId[p]) { d++; p = byId[p].parent_id; } return d; };
+    $("tree-out").innerHTML = SNAPSHOTS.map(n => {
+      const pad = "  ".repeat(depth(n));
+      const lbl = n.label ? ` <span class="lbl">“${n.label}”</span>` : "";
+      return `<div class="tree-node">${pad}<span class="id">${n.id}</span> <span class="meta">pos ${n.position} · ${n.tokens} tok${n.parent_id ? " · ⤷ " + n.parent_id : ""}</span>${lbl}</div>`;
+    }).join("");
+  } catch (e) { show($("tree-out"), e.message, true); }
+  finally { busy(btn, false); }
+}
+
+$("btn-tree").onclick = refreshTree;
+
+$("btn-run").onclick = async () => {
+  const btn = $("btn-run"); busy(btn, true); show($("run-out"), "generating…");
+  try {
+    const res = await call("run", {
+      prompt: $("run-prompt").value,
+      tokens: +$("run-tokens").value,
+      temperature: +$("run-temp").value,
+    });
+    $("run-out").innerHTML = res.prompt + '<span class="gen">' + res.generated_text + '</span>';
+    bars($("run-bars"), res.final_l2_norm_per_layer || [], null);
+  } catch (e) { show($("run-out"), e.message, true); }
+  finally { busy(btn, false); }
+};
+
+$("btn-resume").onclick = async () => {
+  const btn = $("btn-resume"); busy(btn, true); show($("resume-out"), "resuming…");
+  try {
+    const res = await call("resume", { id: $("resume-id").value, tokens: +$("resume-tokens").value });
+    $("resume-out").innerHTML = `resumed @ pos ${res.resumed_at_position}:<span class="gen"> ${res.continuation}</span>`;
+  } catch (e) { show($("resume-out"), e.message, true); }
+  finally { busy(btn, false); }
+};
+
+$("btn-branch").onclick = async () => {
+  const btn = $("btn-branch"); busy(btn, true); show($("branch-out"), "branching…");
+  try {
+    const res = await call("branch", {
+      parent_id: $("branch-parent").value, branch_id: $("branch-id").value,
+      tokens: +$("branch-tokens").value, temperature: +$("branch-temp").value,
+    });
+    $("branch-out").innerHTML = `${res.branch_id} ⤷ ${res.parent_id}:<span class="gen"> ${res.continuation}</span>`;
+    await refreshTree();
+  } catch (e) { show($("branch-out"), e.message, true); }
+  finally { busy(btn, false); }
+};
+
+// cosine in [-1,1]: 1 -> green, 0 -> amber, <0 -> red.
+function cosColor(v) {
+  const t = Math.max(0, Math.min(1, (v + 1) / 2));
+  const hue = 120 * t; // 0=red .. 120=green
+  return `hsl(${hue} 65% 50%)`;
+}
+
+$("btn-diff").onclick = async () => {
+  const btn = $("btn-diff"); busy(btn, true);
+  $("diff-metrics").innerHTML = "diffing…"; $("diff-bars").innerHTML = "";
+  try {
+    const res = await call("diff", { a: $("diff-a").value, b: $("diff-b").value });
+    $("diff-metrics").innerHTML =
+      `<span>A=<b>${res.a}</b></span><span>B=<b>${res.b}</b></span>` +
+      `<span>layers <b>${res.num_layers}</b></span><span>mean cos <b>${res.mean_cosine.toFixed(4)}</b></span>`;
+    bars($("diff-bars"), res.cosine_per_layer, cosColor);
+  } catch (e) { $("diff-metrics").innerHTML = ""; show($("diff-out"), e.message, true); $("diff-out").style.display = "block"; }
+  finally { busy(btn, false); }
+};
+
+$("btn-probe").onclick = async () => {
+  const btn = $("btn-probe"); busy(btn, true);
+  $("probe-metrics").innerHTML = "probing…"; $("probe-bars").innerHTML = "";
+  try {
+    const res = await call("probe", {
+      doc: $("probe-doc").value, question: $("probe-q").value,
+      answer_tokens: +$("probe-tokens").value, compress: $("probe-compress").value,
+    });
+    $("probe-metrics").innerHTML =
+      `<span>answer <b>“${res.baseline_answer.trim()}”</b></span>` +
+      `<span>mean KL <b>${res.mean_kl_nats.toFixed(4)}</b> nats</span>` +
+      `<span>max KL <b>${res.max_kl_nats.toFixed(4)}</b></span>` +
+      `<span>top-1 <b>${res.top1_match}/${res.top1_total}</b></span>` +
+      `<span>ratio <b>${res.compression_ratio.toFixed(2)}×</b></span>`;
+    bars($("probe-bars"), res.kl_per_position, () => "var(--warn)");
+  } catch (e) { $("probe-metrics").innerHTML = ""; }
+  finally { busy(btn, false); }
+};
+
+(async function init() {
+  try {
+    const h = await (await fetch("/health")).json();
+    $("status").textContent = `model=${h.model} · device=${h.device} · dir=${h.dir}`;
+  } catch { $("status").textContent = "offline"; }
+  refreshTree();
+})();
+</script>
+</body>
+</html>

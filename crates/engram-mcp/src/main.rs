@@ -15,9 +15,9 @@
 
 mod jsonrpc;
 mod mcp;
-mod tools;
 
 use engram_core::backend::Device;
+use engram_deck::Engine;
 use std::io::{self, BufReader};
 
 fn parse_device(s: &str) -> Result<Device, String> {
@@ -72,7 +72,7 @@ fn main() -> io::Result<()> {
         cfg.model, cfg.device, cfg.dir
     );
 
-    let engine = tools::Engine::new(cfg.model, cfg.device, cfg.dir);
+    let engine = Engine::new(cfg.model, cfg.device, cfg.dir);
     let server = mcp::Server::new(engine, "engram-mcp", env!("CARGO_PKG_VERSION"));
 
     let stdin = io::stdin();
