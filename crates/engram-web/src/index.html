@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>engram — Web Flight Deck</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg stroke='%237c3aed' stroke-width='7' stroke-linecap='round'%3E%3Cline x1='28' y1='30' x2='72' y2='30'/%3E%3Cline x1='28' y1='50' x2='72' y2='50'/%3E%3Cline x1='28' y1='70' x2='72' y2='70'/%3E%3C/g%3E%3Ccircle cx='50' cy='50' r='9' fill='%23a78bfa'/%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #0e1116; --panel: #161b22; --panel2: #1c232d; --border: #2b3440;
@@ -29,6 +30,7 @@
   }
   header h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
   header h1 b { color: var(--accent); }
+  header .logo { width: 30px; height: 30px; align-self: center; flex-shrink: 0; }
   .status { color: var(--muted); font-family: var(--mono); font-size: 12px; }
   main { max-width: 1100px; margin: 0 auto; padding: 20px;
     display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
@@ -75,6 +77,28 @@
 </head>
 <body>
 <header>
+  <svg class="logo" viewBox="0 0 100 100" role="img" aria-label="engram Logo" xmlns="http://www.w3.org/2000/svg">
+    <style>
+      @keyframes egPulse { 0% { transform: translateY(0); opacity: 0; } 8% { opacity: 1; } 52% { transform: translateY(44px); opacity: 1; } 62% { transform: translateY(44px); opacity: 0; } 100% { transform: translateY(0); opacity: 0; } }
+      @keyframes egFlash { 0%, 100% { opacity: .35; } 6% { opacity: 1; } 16% { opacity: .35; } }
+      @keyframes egBracket { 0%, 50%, 100% { opacity: .55; } 58% { opacity: 1; } 70% { opacity: .55; } }
+      .logo .eg-pulse { animation: egPulse 3s ease-in-out infinite; }
+      .logo .eg-layer { animation: egFlash 3s ease-in-out infinite; }
+      .logo .eg-l1 { animation-delay: .1s; } .logo .eg-l2 { animation-delay: .45s; }
+      .logo .eg-l3 { animation-delay: .8s; } .logo .eg-l4 { animation-delay: 1.15s; }
+      .logo .eg-bracket { animation: egBracket 3s ease-in-out infinite; }
+      @media (prefers-reduced-motion: reduce) { .logo .eg-pulse, .logo .eg-layer, .logo .eg-bracket { animation: none; } .logo .eg-pulse { opacity: 1; } }
+    </style>
+    <path class="eg-bracket" d="M24 18 L15 18 L15 82 L24 82" stroke="#a78bfa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" opacity=".55" fill="none"/>
+    <path class="eg-bracket" d="M76 18 L85 18 L85 82 L76 82" stroke="#a78bfa" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" opacity=".55" fill="none"/>
+    <g stroke="#7c3aed" stroke-width="3" stroke-linecap="round">
+      <line class="eg-layer eg-l1" x1="30" y1="28" x2="70" y2="28" opacity=".35"/>
+      <line class="eg-layer eg-l2" x1="30" y1="43" x2="70" y2="43" opacity=".35"/>
+      <line class="eg-layer eg-l3" x1="30" y1="57" x2="70" y2="57" opacity=".35"/>
+      <line class="eg-layer eg-l4" x1="30" y1="72" x2="70" y2="72" opacity=".35"/>
+    </g>
+    <circle class="eg-pulse" cx="50" cy="28" r="5.5" fill="#a78bfa"/>
+  </svg>
   <h1><b>engram</b> · Web Flight Deck</h1>
   <span class="status" id="status">connecting…</span>
 </header>
