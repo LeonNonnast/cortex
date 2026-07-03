@@ -127,9 +127,12 @@ Legende: ✅ erledigt · 🔬 als nächstes · 📋 spezifiziert, noch nicht geb
   als Trainings-Loss = exakt unsere `probe`-Metrik**).
 
 ### Phase 5 — Vision (wenn der Kern trägt) — 📋 Spec
-- 📋 **5.1 MCP-Flight-Deck** — zweites Frontend, das *nur* das Tap-Protokoll spricht: ein MCP-Server,
-  der Snapshot/Branch/Resume/Probe als Tools exponiert. Beweist die Layer-Trennung doppelt und macht
-  latente Zustände als Dienst nutzbar. Baut komplett auf `engram-core`; kein Modell-Code nötig.
+- ✅ **5.1 MCP-Flight-Deck** (`engram-mcp`) — drittes Frontend, das *nur* das Tap-Protokoll spricht:
+  ein MCP-Server (JSON-RPC 2.0 über stdio), der `run`/`snapshot`/`branch`/`resume`/`tree`/`diff`/`probe`
+  als Tools exponiert. Baut komplett auf `engram-core` + Backend (**kein Modell-Code**), lädt das Modell
+  **einmal** und nutzt es über alle Calls wieder (Compute-Amortisation), und liest **dieselben On-Disk-
+  Snapshots, die die CLI schreibt** — die Layer-Trennung doppelt bewiesen. Verifiziert: `resume` eines
+  CLI-erzeugten Snapshots setzt latent korrekt fort. *(Offen: HTTP/SSE-Transport, Vela-Andockung 5.2.)*
   **Literatur-Anker** (→ [`latent-state-memory.md`](docs/research/latent-state-memory.md), Blickwinkel 3):
   die Compute-Amortisation ist industriell etabliert — Prompt Cache (arXiv:2311.04934, 8× GPU / **60× CPU**,
   spiegelt Befund #7), CacheBlend (arXiv:2405.16444, 2,2–3,3× TTFT, non-prefix-Reuse), DroidSpeak

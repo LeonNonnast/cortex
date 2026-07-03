@@ -31,6 +31,10 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **`crates/engram-cli`** — first Flight Deck (`engram` binary).
 - **`crates/engram-tui`** — second Flight Deck: an interactive ratatui steering
   dial (`engram-tui` binary), built entirely on the public backend API.
+- **`crates/engram-mcp`** — third Flight Deck: an MCP server (`engram-mcp` binary,
+  JSON-RPC 2.0 over stdio) exposing snapshot/branch/resume/tree/diff/probe/run as
+  tools. Builds only on `engram-core` + the backend — no model code — and loads
+  the model once, reusing it across calls (compute amortization).
 
 ## Status
 
@@ -42,7 +46,9 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **CUDA ✅** — optional GPU backend (`--features cuda`, `--device cuda`).
 - **TUI ✅** — second Flight Deck: interactive steering dial (`engram-tui`), the
   L1 sweep made live (←/→ = α; watch P(pos)/P(neg) and coherence move).
-- MVP complete. Backlog: more Flight Decks (Web/MCP), heatmap viz, KV-snapshot compression.
+- **MCP ✅** — third Flight Deck (Roadmap 5.1): `engram-mcp` exposes the Tap surface
+  as MCP tools over stdio; reads the same on-disk snapshots the CLI writes.
+- MVP complete. Backlog: Web Flight Deck, heatmap viz, amortized KV-gist encoder.
 
 ## Quickstart
 
@@ -82,6 +88,22 @@ Interactive steering dial (second Flight Deck):
 cargo build -p engram-tui
 ./target/debug/engram-tui              # ←/→ move α; watch P(pos)/P(neg) live
 ./target/debug/engram-tui --once --alpha -16   # headless single readout
+```
+
+MCP server (third Flight Deck — Roadmap 5.1): speaks JSON-RPC 2.0 over stdio and
+exposes the Tap surface as tools. Point any MCP client at the binary:
+
+```bash
+cargo build -p engram-mcp
+# --model / --device / --dir configurable (or ENGRAM_MODEL / ENGRAM_DEVICE / ENGRAM_SNAPSHOT_DIR)
+./target/debug/engram-mcp --device cpu
+
+# Drive it by hand — initialize, list tools, resume a CLI-written snapshot:
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resume","arguments":{"id":"root","tokens":8}}}' \
+  | ./target/debug/engram-mcp
 ```
 
 GPU (requires the CUDA toolkit; see SPEC §8):
