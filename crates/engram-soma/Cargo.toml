@@ -1,0 +1,21 @@
+[package]
+name = "engram-soma"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# engram-soma: the "soma" reasoner — an OpenAI-compatible chat client (Ollama/vLLM)
+# behind a transport-agnostic `Reasoner` trait. It is NOT an engram `Backend`:
+# a serving engine cannot expose an opaque KV snapshot (see docs/impl-plan-soma-agent.md §1.1),
+# so it deliberately does not implement get_state/set_state.
+[lib]
+name = "engram_soma"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+async-openai = { version = "0.41.1", default-features = false, features = ["rustls", "chat-completion"] }

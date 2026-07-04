@@ -8,6 +8,7 @@ members = [
     "crates/engram-deck",
     "crates/engram-mcp",
     "crates/engram-web",
+    "crates/engram-soma",
 ]
 
 [workspace.package]
