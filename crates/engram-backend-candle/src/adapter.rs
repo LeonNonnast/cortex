@@ -59,6 +59,51 @@ pub struct GistReport {
     pub quant_answer: Option<Vec<u32>>,
 }
 
+/// Result of an *amortized* KV-encoder run (Roadmap 4.1, the open frontier past
+/// L3b/#18). Unlike the transductive gist — optimized per (doc, question) — one
+/// small cross-attention encoder is trained across `train` docs and then applied
+/// with a single forward pass to held-out `eval` docs. The eval numbers say
+/// whether latent→latent projection *generalizes*.
+pub struct EncoderReport {
+    /// Mean per-doc training KL (nats) at each optimizer step.
+    pub losses: Vec<f32>,
+    /// Final mean KL over all train docs (encoder forward, no per-doc opt).
+    pub train_kl: f32,
+    /// Mean KL over held-out eval docs (encoder forward only) — the headline.
+    pub eval_kl: f32,
+    pub eval_exact: usize,
+    pub eval_n: usize,
+    pub eval_fact_hits: usize,
+    pub eval_fact_total: usize,
+    /// Fact-hits of the full-KV *teacher* on eval (anchor: validates the corpus —
+    /// a compressed miss is only meaningful if the teacher itself answers).
+    pub teacher_fact_hits: usize,
+    /// Mean transductive same-doc gist KL on the eval docs (if measured) — the
+    /// reference the amortized encoder is trying to approach (the "amortization gap").
+    pub trans_kl: Option<f32>,
+    pub trans_fact_hits: Option<usize>,
+    /// Gist tokens per layer.
+    pub k: usize,
+    /// Mean k / doc_len over the eval docs (byte ratio vs. full KV).
+    pub mean_pct: f64,
+    /// Learnable encoder parameter count (query slots across layers).
+    pub n_params: usize,
+}
+
+/// Per-doc teacher data precomputed once (full KV as encoder input + the
+/// teacher-forced answer distributions the KL is measured against).
+struct TeacherDoc {
+    full_k: Vec<Tensor>,
+    full_v: Vec<Tensor>,
+    q_input: Tensor,
+    p_teacher: Vec<Tensor>,
+    h_teacher: Vec<f32>,
+    teacher_answer: Vec<u32>,
+    lq: usize,
+    doc_len: usize,
+    expect: Option<String>,
+}
+
 impl CandleBackend {
     /// Download (or use cached) weights/tokenizer/config from the HF hub and
     /// build the model on `device`. MVP loads in F32 (safe on CPU).
@@ -622,6 +667,314 @@ impl CandleBackend {
             }
         }
         Ok(Tensor::from_vec(deq, shape, &self.device)?)
+    }
+
+    /// Numerically-stable f32 softmax over a logit slice (host-side).
+    fn softmax_f32(lg: &[f32]) -> Vec<f32> {
+        let m = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut e: Vec<f32> = lg.iter().map(|x| (x - m).exp()).collect();
+        let z: f32 = e.iter().sum();
+        for x in e.iter_mut() {
+            *x /= z;
+        }
+        e
+    }
+
+    /// Precompute a doc's teacher data ONCE: the full-KV run as the encoder's
+    /// input (detached constants), plus the teacher-forced answer distributions
+    /// the KL is later measured against. Mirrors the teacher block of
+    /// [`Self::learn_kv_gist`] but keeps the full K/V for re-encoding each step.
+    fn teacher_doc(
+        &mut self,
+        doc: &[u32],
+        question: &[u32],
+        answer_tokens: usize,
+        expect: Option<String>,
+    ) -> Result<TeacherDoc> {
+        anyhow::ensure!(!question.is_empty(), "question must be non-empty");
+        let greedy = SamplerConfig::greedy();
+        let dev = self.device.clone();
+
+        // Teacher distributions over the teacher-forced answer.
+        self.model.clear_kv_cache();
+        self.prefill(doc, &greedy)?;
+        let mut dist = None;
+        for &q in question {
+            dist = Some(self.step(q, &greedy)?.logits);
+        }
+        let mut tlogits = dist.context("question produced no logits")?;
+        let mut teacher_answer = Vec::with_capacity(answer_tokens);
+        let mut p_teacher = Vec::with_capacity(answer_tokens);
+        let mut h_teacher = Vec::with_capacity(answer_tokens);
+        for i in 0..answer_tokens {
+            let p = Self::softmax_f32(&tlogits);
+            let a = p
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (j, &x)| {
+                    if x > bv {
+                        (j, x)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0 as u32;
+            h_teacher.push(p.iter().filter(|&&q| q > 0.0).map(|&q| -q * q.ln()).sum());
+            p_teacher.push(Tensor::new(p.as_slice(), &dev)?);
+            teacher_answer.push(a);
+            if i + 1 < answer_tokens {
+                tlogits = self.step(a, &greedy)?.logits;
+            }
+        }
+
+        // Full KV = the encoder's input. Detach: it is a constant to the encoder
+        // (model weights are not Vars, so no grad tracks it) and detaching also
+        // frees the prefill graph.
+        self.model.clear_kv_cache();
+        self.prefill(doc, &greedy)?;
+        let full = self.model.export_kv();
+        let doc_len = full
+            .first()
+            .and_then(|o| o.as_ref())
+            .map(|(kk, _)| kk.dims()[2])
+            .context("no KV after prefill")?;
+        let mut full_k = Vec::with_capacity(full.len());
+        let mut full_v = Vec::with_capacity(full.len());
+        for kv in &full {
+            let (kf, vf) = kv.as_ref().context("empty layer KV")?;
+            full_k.push(kf.to_dtype(DType::F32)?.detach());
+            full_v.push(vf.to_dtype(DType::F32)?.detach());
+        }
+        let q_input = Tensor::new(question, &dev)?.unsqueeze(0)?;
+        Ok(TeacherDoc {
+            full_k,
+            full_v,
+            q_input,
+            p_teacher,
+            h_teacher,
+            teacher_answer,
+            lq: question.len(),
+            doc_len,
+            expect,
+        })
+    }
+
+    /// The amortized encoder: `k` learnable query slots per layer address the
+    /// doc's full K/V by scaled dot-product attention (softmax over positions),
+    /// pooling each into `k` gist K/V tokens. The SAME attention weights pool both
+    /// K and V. Pure function of the query Vars → shared across all docs (amortized),
+    /// differentiable, and reduces to mean-pooling when the queries are uniform.
+    fn encode_gist(
+        queries: &[Var],
+        full_k: &[Tensor],
+        full_v: &[Tensor],
+        d: usize,
+    ) -> Result<Vec<Option<(Tensor, Tensor)>>> {
+        let scale = 1.0 / (d as f64).sqrt();
+        queries
+            .iter()
+            .zip(full_k)
+            .zip(full_v)
+            .map(|((q, kf), vf)| -> Result<_> {
+                let q = q.as_tensor().contiguous()?; // [1,kvh,k,d]
+                let kt = kf.transpose(D::Minus2, D::Minus1)?.contiguous()?; // [1,kvh,d,seq]
+                let scores = q.matmul(&kt)?.affine(scale, 0.0)?; // [1,kvh,k,seq]
+                let a = candle_nn::ops::softmax(&scores, D::Minus1)?;
+                let gk = a.matmul(&kf.contiguous()?)?; // [1,kvh,k,d]
+                let gv = a.matmul(&vf.contiguous()?)?;
+                Ok(Some((gk, gv)))
+            })
+            .collect()
+    }
+
+    /// Import a gist KV and roll the teacher-forced answer out autoregressively,
+    /// returning (summed answer cross-entropy graph node if `want_loss`, mean
+    /// per-position KL, per-position argmax). Shared by train and eval.
+    fn rollout(
+        me: &mut Self,
+        gist: Vec<Option<(Tensor, Tensor)>>,
+        doc: &TeacherDoc,
+        k: usize,
+        want_loss: bool,
+    ) -> Result<(Option<Tensor>, f32, Vec<u32>)> {
+        me.model.import_kv(gist);
+        let n = doc.p_teacher.len();
+        let mut ce_sum: Option<Tensor> = None;
+        let mut kl = 0.0f32;
+        let mut ans = Vec::with_capacity(n);
+        let mut logits = me.model.forward(&doc.q_input, k)?;
+        let mut offset = k + doc.lq;
+        for i in 0..n {
+            let lg = logits.i((0, 0))?;
+            let logp = candle_nn::ops::log_softmax(&lg, D::Minus1)?;
+            let ce = doc.p_teacher[i].mul(&logp)?.sum_all()?.neg()?;
+            kl += (ce.to_scalar::<f32>()? - doc.h_teacher[i]).max(0.0);
+            ans.push(lg.argmax(D::Minus1)?.to_scalar::<u32>()?);
+            if want_loss {
+                ce_sum = Some(match ce_sum {
+                    None => ce,
+                    Some(acc) => (acc + ce)?,
+                });
+            }
+            if i + 1 < n {
+                let tok = Tensor::new(&[doc.teacher_answer[i]], &me.device)?.unsqueeze(0)?;
+                logits = me.model.forward(&tok, offset)?;
+                offset += 1;
+            }
+        }
+        Ok((ce_sum, kl / n as f32, ans))
+    }
+
+    /// Amortized KV-encoder (Roadmap 4.1, the open frontier past L3b/#18). Trains
+    /// ONE small cross-attention encoder over `train` docs (loss = mean answer KL
+    /// against each doc's full-KV teacher), then applies it with a single forward
+    /// pass to held-out `eval` docs. If `trans_steps` is set, also runs the
+    /// transductive [`Self::learn_kv_gist`] on each eval doc for the same `k` as a
+    /// reference (the "amortization gap"). CPU/F32 recommended.
+    #[allow(clippy::too_many_arguments)] // a research harness knob-set
+    pub fn learn_kv_encoder(
+        &mut self,
+        train: &[(Vec<u32>, Vec<u32>, Option<String>)],
+        eval: &[(Vec<u32>, Vec<u32>, Option<String>)],
+        answer_tokens: usize,
+        k: usize,
+        steps: usize,
+        batch: usize,
+        lr: f64,
+        trans_steps: Option<usize>,
+    ) -> Result<EncoderReport> {
+        use candle_nn::optim::{AdamW, ParamsAdamW};
+        use candle_nn::Optimizer;
+        anyhow::ensure!(
+            k >= 1 && answer_tokens >= 1 && steps >= 1 && batch >= 1,
+            "k, answer_tokens, steps, batch must be >= 1"
+        );
+        anyhow::ensure!(
+            !train.is_empty() && !eval.is_empty(),
+            "need at least one train and one eval doc"
+        );
+        let kvh = self.cfg.num_key_value_heads;
+        let d = self.cfg.hidden_size / self.cfg.num_attention_heads;
+        let dev = self.device.clone();
+
+        // Precompute teacher data (full KV as encoder input) for every doc, once.
+        let mut train_docs = Vec::with_capacity(train.len());
+        for (doc, q, exp) in train {
+            train_docs.push(self.teacher_doc(doc, q, answer_tokens, exp.clone())?);
+        }
+        let mut eval_docs = Vec::with_capacity(eval.len());
+        for (doc, q, exp) in eval {
+            eval_docs.push(self.teacher_doc(doc, q, answer_tokens, exp.clone())?);
+        }
+        // k may not exceed the shortest doc (attention pools ≤ seq positions).
+        let min_seq = train_docs
+            .iter()
+            .chain(&eval_docs)
+            .map(|t| t.doc_len)
+            .min()
+            .context("no docs")?;
+        let k = k.min(min_seq);
+
+        // Encoder params: one query set [1,kvh,k,d] per layer, small uniform init
+        // (breaks the k-slot symmetry so training differentiates the slots).
+        let n_layers = train_docs[0].full_k.len();
+        let mut rng = StdRng::seed_from_u64(0xE7C0DE);
+        let mut queries: Vec<Var> = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let init: Vec<f32> = (0..kvh * k * d).map(|_| rng.gen_range(-0.02f32..0.02)).collect();
+            queries.push(Var::from_tensor(&Tensor::from_vec(init, (1, kvh, k, d), &dev)?)?);
+        }
+        let n_params = n_layers * kvh * k * d;
+        let mut opt = AdamW::new(queries.clone(), ParamsAdamW { lr, ..Default::default() })?;
+
+        // --- Train: minibatch-cycle over train docs; loss = mean answer CE. ---
+        let mut losses = Vec::with_capacity(steps);
+        for step in 0..steps {
+            let mut ce_total: Option<Tensor> = None;
+            let mut kl_sum = 0.0f32;
+            for b in 0..batch {
+                let doc = &train_docs[(step * batch + b) % train_docs.len()];
+                let gist = Self::encode_gist(&queries, &doc.full_k, &doc.full_v, d)?;
+                let (ce, kl, _) = Self::rollout(self, gist, doc, k, true)?;
+                kl_sum += kl;
+                if let Some(ce) = ce {
+                    ce_total = Some(match ce_total {
+                        None => ce,
+                        Some(acc) => (acc + ce)?,
+                    });
+                }
+            }
+            let loss = (ce_total.context("no answer positions")? / (batch * answer_tokens) as f64)?;
+            losses.push(kl_sum / batch as f32);
+            if step == 0 {
+                let g = loss.backward()?;
+                anyhow::ensure!(
+                    g.get(queries[0].as_tensor()).is_some(),
+                    "autograd did not reach the encoder query Vars"
+                );
+            }
+            opt.backward_step(&loss)?;
+        }
+
+        // --- Measure train KL (encoder forward, no grad) over all train docs. ---
+        let mut train_kl = 0.0f32;
+        for doc in &train_docs {
+            let gist = Self::encode_gist(&queries, &doc.full_k, &doc.full_v, d)?;
+            train_kl += Self::rollout(self, gist, doc, k, false)?.1;
+        }
+        train_kl /= train_docs.len() as f32;
+
+        // --- Eval on HELD-OUT docs: encoder forward only, no per-doc opt. ---
+        let (mut eval_kl, mut eval_exact, mut eval_fact_hits, mut eval_fact_total) =
+            (0.0f32, 0usize, 0usize, 0usize);
+        let (mut teacher_fact_hits, mut pct_sum) = (0usize, 0.0f64);
+        for doc in &eval_docs {
+            let gist = Self::encode_gist(&queries, &doc.full_k, &doc.full_v, d)?;
+            let (_, kl, ans) = Self::rollout(self, gist, doc, k, false)?;
+            eval_kl += kl;
+            eval_exact += (ans == doc.teacher_answer) as usize;
+            pct_sum += k as f64 / doc.doc_len.max(1) as f64;
+            if let Some(exp) = doc.expect.as_deref().filter(|s| !s.is_empty()) {
+                eval_fact_total += 1;
+                eval_fact_hits += self.detokenize(&ans)?.contains(exp) as usize;
+                teacher_fact_hits += self.detokenize(&doc.teacher_answer)?.contains(exp) as usize;
+            }
+        }
+        let eval_n = eval_docs.len();
+        eval_kl /= eval_n as f32;
+        let mean_pct = pct_sum / eval_n as f64;
+
+        // --- Optional reference: transductive gist per eval doc (amortization gap). ---
+        let (trans_kl, trans_fact_hits) = if let Some(ts) = trans_steps {
+            let (mut sum, mut fh) = (0.0f32, 0usize);
+            for (doc_tok, q_tok, exp) in eval {
+                let rep = self.learn_kv_gist(doc_tok, q_tok, answer_tokens, k, ts, lr, false)?;
+                sum += rep.final_kl;
+                if let Some(e) = exp.as_deref().filter(|s| !s.is_empty()) {
+                    fh += self.detokenize(&rep.gist_answer)?.contains(e) as usize;
+                }
+            }
+            (Some(sum / eval.len() as f32), Some(fh))
+        } else {
+            (None, None)
+        };
+
+        self.model.clear_kv_cache();
+        Ok(EncoderReport {
+            losses,
+            train_kl,
+            eval_kl,
+            eval_exact,
+            eval_n,
+            eval_fact_hits,
+            eval_fact_total,
+            teacher_fact_hits,
+            trans_kl,
+            trans_fact_hits,
+            k,
+            mean_pct,
+            n_params,
+        })
     }
 
     /// Forced-choice accuracy over `(prompt, correct_id, wrong_id)` test triples:
