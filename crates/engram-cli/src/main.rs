@@ -8,7 +8,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use engram_agent::{memory_tools, AgentLoop, HashEmbedder, MemoryStore, ToolRegistry};
 use engram_backend_candle::CandleBackend;
 use engram_core::backend::{Device, LayerActivations};
 use engram_core::state::SnapshotStore;
@@ -16,6 +18,7 @@ use engram_core::{
     inspector, Backend, Bus, Compression, CompressionStats, Controller, Event, Observer,
     SamplerConfig,
 };
+use engram_soma::SomaClient;
 
 #[derive(Parser)]
 #[command(name = "engram", about = "Latent-state snapshot runtime (Flight Deck CLI)")]
@@ -511,6 +514,43 @@ enum Cmd {
         #[arg(long, default_value = "out/analytics.jsonl")]
         log: String,
     },
+    /// Amortized KV-encoder (Roadmap 4.1 — the open frontier past L3b/#18): train
+    /// ONE small cross-attention encoder over `--train` that projects a doc's full
+    /// KV into `k` gist tokens, then apply it in a single forward pass to held-out
+    /// `--eval` docs. Reports train vs. held-out KL — does latent→latent projection
+    /// *generalize*? — plus exact/fact-hit and an optional transductive reference.
+    LearnKvEncoder {
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        /// Probe-set JSONL the encoder is trained on.
+        #[arg(long, default_value = "data/probes/amortize_train.jsonl")]
+        train: String,
+        /// Held-out probe-set JSONL (disjoint entities) — the generalization test.
+        #[arg(long, default_value = "data/probes/amortize_eval.jsonl")]
+        eval: String,
+        /// Answer tokens teacher-forced for the multi-position KL.
+        #[arg(long, default_value_t = 1)]
+        answer_tokens: usize,
+        /// Gist KV tokens per layer (clamped to the shortest doc).
+        #[arg(long, default_value_t = 8)]
+        k: usize,
+        /// AdamW optimizer steps.
+        #[arg(long, default_value_t = 300)]
+        steps: usize,
+        /// Docs per minibatch (cycled deterministically across steps).
+        #[arg(long, default_value_t = 8)]
+        batch: usize,
+        /// AdamW learning rate.
+        #[arg(long, default_value_t = 0.02)]
+        lr: f64,
+        /// Also run the transductive gist on each eval doc (this many steps) as the
+        /// reference frontier — the "amortization gap". 0 = skip.
+        #[arg(long, default_value_t = 0)]
+        vs_transductive: usize,
+        /// Append-only analytics log (JSONL); one timestamped record per run.
+        #[arg(long, default_value = "out/analytics.jsonl")]
+        log: String,
+    },
     /// Restore a snapshot by id and continue generating M tokens.
     Resume {
         #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
@@ -523,6 +563,22 @@ enum Cmd {
         seed: u64,
         #[arg(long, default_value = "data/snapshots")]
         dir: String,
+    },
+    /// Soma agent loop (engram-soma reasoner + engram-agent memory tools).
+    /// Single-shot with `--prompt`, or an interactive REPL when omitted.
+    Agent {
+        /// Single-shot user message. Omit to start an interactive REPL.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Memory embedder: `hash` (instant, non-semantic) or `candle` (latent).
+        #[arg(long, default_value = "hash")]
+        embedder: String,
+        /// Candle embedder model id (only used when --embedder candle).
+        #[arg(long, default_value = "Qwen/Qwen2.5-1.5B-Instruct")]
+        model: String,
+        /// Log each tool call/result to stderr.
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -857,6 +913,10 @@ fn continue_from(
 /// One case in a `probe-set` JSONL file. `doc` (inline) or `doc_file` supplies
 /// the passage; `question` is the probe. `expect`/`fact_pos`/`kind` are optional
 /// labels used for the fact-hit metric and the sliced aggregates.
+/// A tokenized probe triple `(doc_tokens, question_tokens, expect)` fed to the
+/// amortized KV-encoder trainer.
+type ProbeTriples = Vec<(Vec<u32>, Vec<u32>, Option<String>)>;
+
 #[derive(Deserialize)]
 struct ProbeCase {
     #[serde(default)]
@@ -1893,6 +1953,93 @@ fn main() -> Result<()> {
             }
         }
 
+        Cmd::LearnKvEncoder { model, train, eval, answer_tokens, k, steps, batch, lr, vs_transductive, log } => {
+            anyhow::ensure!(
+                k >= 1 && steps >= 1 && answer_tokens >= 1 && batch >= 1,
+                "--k, --steps, --answer-tokens, --batch must be >= 1"
+            );
+            eprintln!("Loading {model} …");
+            let mut b = CandleBackend::load(&model, device)?;
+
+            // Load a probe-set JSONL → (doc_tokens, question_tokens, expect).
+            let read_set = |b: &CandleBackend, path: &str| -> anyhow::Result<ProbeTriples> {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("read probe set {path}"))?;
+                let mut out = Vec::new();
+                for (ln, line) in raw.lines().enumerate() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    let c: ProbeCase = serde_json::from_str(t)
+                        .with_context(|| format!("{path}:{} — invalid JSON case", ln + 1))?;
+                    let doc_text = match &c.doc_file {
+                        Some(p) => std::fs::read_to_string(p)
+                            .with_context(|| format!("read doc_file {p}"))?,
+                        None => c.doc.clone(),
+                    };
+                    out.push((
+                        b.tokenize(&doc_text)?,
+                        b.tokenize(&c.question)?,
+                        c.expect.clone().filter(|s| !s.is_empty()),
+                    ));
+                }
+                anyhow::ensure!(!out.is_empty(), "no cases in {path}");
+                Ok(out)
+            };
+            let train_set = read_set(&b, &train)?;
+            let eval_set = read_set(&b, &eval)?;
+            eprintln!(
+                "{} train docs, {} eval docs · k={k} steps={steps} batch={batch} lr={lr}",
+                train_set.len(), eval_set.len()
+            );
+            let trans = (vs_transductive > 0).then_some(vs_transductive);
+            let rep = b.learn_kv_encoder(
+                &train_set, &eval_set, answer_tokens, k, steps, batch, lr, trans,
+            )?;
+
+            let fh = |h: usize, t: usize| if t > 0 {
+                format!("{h}/{t} ({:.0}%)", 100.0 * h as f32 / t as f32)
+            } else {
+                "—".into()
+            };
+            println!("\n=== amortized KV-encoder (4.1): {} gist tokens/layer · {} learned params ===",
+                rep.k, rep.n_params);
+            let stride = rep.losses.len().div_ceil(8).max(1);
+            let trace: Vec<String> = rep.losses.iter().enumerate()
+                .filter(|(i, _)| i % stride == 0 || *i + 1 == rep.losses.len())
+                .map(|(i, kl)| format!("{i}:{kl:.2e}")).collect();
+            println!("KL trace  : {}", trace.join("  "));
+            println!("train KL  : {:.3e} nats  (over {} docs, encoder forward)",
+                rep.train_kl, train_set.len());
+            println!("eval  KL  : {:.3e} nats  (HELD-OUT, encoder forward only) · exact {} · fact {} · teacher-anchor {} · ~{:.1}% of full KV",
+                rep.eval_kl,
+                fh(rep.eval_exact, rep.eval_n),
+                fh(rep.eval_fact_hits, rep.eval_fact_total),
+                fh(rep.teacher_fact_hits, rep.eval_fact_total),
+                rep.mean_pct * 100.0);
+            if let Some(tkl) = rep.trans_kl {
+                println!("trans ref : {:.3e} nats  (transductive, same k, per eval doc) · fact {}",
+                    tkl, fh(rep.trans_fact_hits.unwrap_or(0), rep.eval_fact_total));
+                let gap = if tkl > 0.0 { rep.eval_kl / tkl } else { f32::NAN };
+                println!("            amortization gap ≈ {gap:.1}× (held-out ÷ transductive)");
+            }
+            println!("\nRead: if eval KL ≈ train KL and stays near the transductive reference,\n\
+                the encoder LEARNED a generalizing latent→latent projection — one forward\n\
+                pass, no per-doc optimization. A large train↔eval gap = it memorized.");
+            log_analytics(&log, serde_json::json!({
+                "cmd": "learn-kv-encoder", "model": model, "device": device.to_string(),
+                "train": train, "eval": eval, "train_docs": train_set.len(), "eval_docs": rep.eval_n,
+                "k": rep.k, "answer_tokens": answer_tokens, "steps": steps, "batch": batch, "lr": lr,
+                "n_params": rep.n_params, "train_kl": rep.train_kl, "eval_kl": rep.eval_kl,
+                "eval_exact": rep.eval_exact, "eval_fact_hits": rep.eval_fact_hits,
+                "eval_fact_total": rep.eval_fact_total, "teacher_fact_hits": rep.teacher_fact_hits,
+                "mean_pct_of_full": rep.mean_pct, "trans_kl": rep.trans_kl,
+                "trans_fact_hits": rep.trans_fact_hits,
+            }))?;
+            println!("analytics appended → {log}");
+        }
+
         Cmd::Resume { model, id, tokens, seed, dir } => {
             let sampler = SamplerConfig { temperature: 0.0, top_p: None, seed };
             eprintln!("Loading {model} …");
@@ -2011,6 +2158,63 @@ fn main() -> Result<()> {
                 "Per-layer cosine '{a}' vs '{b}' → {out} ({} layers, mean {mean:.4})",
                 cos.len()
             );
+        }
+
+        Cmd::Agent { prompt, embedder, model, verbose } => {
+            const SYSTEM: &str = "You are an assistant with long-term memory. \
+                When the user tells you a fact, decision, or preference worth \
+                remembering, call memory_store to save it. When the user asks \
+                about something that might have been discussed before, call \
+                memory_recall FIRST, then answer using what you recalled. Be concise.";
+
+            let soma = SomaClient::from_env();
+            eprintln!("reasoner: {} @ {}", soma.config().model, soma.config().base_url);
+
+            let store = match embedder.as_str() {
+                "hash" => Arc::new(MemoryStore::new(Arc::new(HashEmbedder::new(256)))),
+                "candle" => {
+                    eprintln!("embedder: candle ({model}) — the latent path");
+                    engram_agent::memory::candle_memory(&model)?
+                }
+                other => anyhow::bail!("--embedder must be `hash` or `candle`, got {other:?}"),
+            };
+
+            let mut registry = ToolRegistry::new();
+            registry.extend(memory_tools(store));
+
+            let agent = AgentLoop::new(soma, registry).with_system(SYSTEM).verbose(verbose);
+
+            let rt = tokio::runtime::Runtime::new().context("build tokio runtime")?;
+            match prompt {
+                Some(p) => {
+                    let answer = rt.block_on(agent.run(p))?;
+                    println!("{answer}");
+                }
+                None => {
+                    eprintln!("engram agent — interactive REPL (\"exit\" or EOF to quit)");
+                    let mut history = Vec::new();
+                    let stdin = std::io::stdin();
+                    loop {
+                        eprint!("> ");
+                        std::io::Write::flush(&mut std::io::stderr()).ok();
+                        let mut line = String::new();
+                        let n = std::io::BufRead::read_line(&mut stdin.lock(), &mut line)
+                            .context("read stdin")?;
+                        if n == 0 {
+                            break; // EOF
+                        }
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if line == "exit" {
+                            break;
+                        }
+                        let answer = rt.block_on(agent.run_with_history(&mut history, line))?;
+                        println!("{answer}");
+                    }
+                }
+            }
         }
     }
     Ok(())

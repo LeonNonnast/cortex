@@ -11,10 +11,13 @@ path = "src/main.rs"
 [dependencies]
 engram-core = { path = "../engram-core" }
 engram-backend-candle = { path = "../engram-backend-candle" }
+engram-soma = { path = "../engram-soma" }
+engram-agent = { path = "../engram-agent" }
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [features]
 # Pass through to enable the candle CUDA backend: `cargo build --features cuda`.
