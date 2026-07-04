@@ -275,10 +275,13 @@ pub struct Hit {
 /// ([`MemoryStore::rank_by_uncertainty`]): `residual_uncertainty` is the model's
 /// uncertainty about the query *after* injecting this memory's latent state —
 /// lower means the memory helps more. `None` when no latent signal is available.
+/// `combined_score` is the final ranking key: cosine similarity penalized by the
+/// residual uncertainty (`cosine - lambda * residual`); higher ranks first.
 #[derive(Debug, Clone)]
 pub struct Ranked {
     pub hit: Hit,
     pub residual_uncertainty: Option<f32>,
+    pub combined_score: f32,
 }
 
 /// Tier-1 index entry: always resident, small.
@@ -308,7 +311,23 @@ pub struct MemoryStore {
     counter: AtomicUsize,
     /// When set, KV payloads are persisted here and loaded lazily.
     dir: Option<PathBuf>,
+    /// Weight of the SeaKR residual-uncertainty penalty in the combined selection
+    /// score (`cosine - select_lambda * residual`). Small by design — see
+    /// [`DEFAULT_SELECT_LAMBDA`].
+    select_lambda: f32,
 }
+
+/// Default weight of the uncertainty penalty in the combined selection score.
+///
+/// Cosine lives in `[-1, 1]` and the residual uncertainty in `[0, 1]`, so with
+/// `lambda = 0.15` the penalty is bounded to `[0, 0.15]`: uncertainty can only
+/// reorder candidates whose cosine scores are within ~0.15 of each other (a near
+/// tie), and can never overturn a clear cosine lead. This keeps selection from
+/// *degrading* cosine — the failure the SeaKR stress test exposed on 1.5B/CPU,
+/// where the single-pass entropy signal was too weak to trust as a pure ranker —
+/// while still letting a confident signal break ties. See
+/// `docs/memory-injection-implementation.md` §7/§9.
+pub const DEFAULT_SELECT_LAMBDA: f32 = 0.15;
 
 impl MemoryStore {
     /// In-memory store: the KV payload stays in RAM.
@@ -318,6 +337,7 @@ impl MemoryStore {
             entries: Mutex::new(Vec::new()),
             counter: AtomicUsize::new(0),
             dir: None,
+            select_lambda: DEFAULT_SELECT_LAMBDA,
         }
     }
 
@@ -329,7 +349,17 @@ impl MemoryStore {
             entries: Mutex::new(Vec::new()),
             counter: AtomicUsize::new(0),
             dir: Some(dir),
+            select_lambda: DEFAULT_SELECT_LAMBDA,
         }
+    }
+
+    /// Override the uncertainty-penalty weight for SeaKR selection (see
+    /// [`DEFAULT_SELECT_LAMBDA`]). `0.0` disables the penalty (pure cosine);
+    /// larger values let the uncertainty signal reorder wider cosine gaps.
+    /// Clamped to be non-negative.
+    pub fn with_select_lambda(mut self, lambda: f32) -> Self {
+        self.select_lambda = lambda.max(0.0);
+        self
     }
 
     /// True if this store lazily persists KV payloads to disk.
@@ -422,13 +452,16 @@ impl MemoryStore {
     }
 
     /// SeaKR-style ranking with the numbers exposed: the cosine top-`prefilter`
-    /// candidates, each scored by how much its latent state reduces the model's
-    /// uncertainty about `query` (lower = better), sorted ascending by that
-    /// residual uncertainty. Candidates with no latent state / no signal (e.g. a
-    /// non-candle store) carry `None` and sort after the scored ones, keeping
-    /// their cosine order — graceful degradation to [`search`](Self::search).
-    /// Useful for inspection; [`select_by_uncertainty`](Self::select_by_uncertainty)
-    /// wraps it for the routing path.
+    /// candidates, each scored by a **combined** key `cosine - lambda * residual`
+    /// (see [`DEFAULT_SELECT_LAMBDA`]), sorted descending (higher = better). The
+    /// residual is how much a memory's latent state reduces the model's
+    /// uncertainty about `query` (lower = better); candidates with no latent state
+    /// / no signal (e.g. a non-candle store) contribute a `0` penalty, so their
+    /// combined score is pure cosine — graceful degradation to
+    /// [`search`](Self::search). Because the penalty is bounded to `[0, lambda]`,
+    /// uncertainty only reorders near-cosine-ties and never overturns a clear
+    /// cosine lead. Useful for inspection;
+    /// [`select_by_uncertainty`](Self::select_by_uncertainty) wraps it for routing.
     pub fn rank_by_uncertainty(&self, query: &str, prefilter: usize) -> Result<Vec<Ranked>> {
         let candidates = self.search(query, prefilter.max(1))?;
         let mut scored: Vec<Ranked> = Vec::with_capacity(candidates.len());
@@ -437,21 +470,23 @@ impl MemoryStore {
                 Some(state) => self.embedder.uncertainty_given_state(&state, query)?,
                 None => None,
             };
+            // No signal → 0 penalty → combined score is pure cosine.
+            let combined_score =
+                hit.score - self.select_lambda * residual_uncertainty.unwrap_or(0.0);
             scored.push(Ranked {
                 hit,
                 residual_uncertainty,
+                combined_score,
             });
         }
-        // Ascending by uncertainty; `None` sinks to the bottom. `sort_by` is
-        // stable, so ties (and the `None` tail) keep the incoming cosine order.
-        scored.sort_by(
-            |a, b| match (a.residual_uncertainty, b.residual_uncertainty) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            },
-        );
+        // Descending by combined score. `search` already returns cosine-descending
+        // order and `sort_by` is stable, so equal combined scores (and the whole
+        // no-signal case) preserve that cosine order.
+        scored.sort_by(|a, b| {
+            b.combined_score
+                .partial_cmp(&a.combined_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         Ok(scored)
     }
 
@@ -742,5 +777,99 @@ mod tests {
         let block = store.format_hits(&hits, 0.9).unwrap();
         assert!(block.contains("alpha"));
         assert!(!block.contains("delta"));
+    }
+
+    /// A latent-bearing embedder with fully deterministic cosine + residual.
+    /// A memory is stored as `"m|<cos>|<unc>"`; the query is any other string and
+    /// embeds to the unit vector `[1,0]`, so `cosine(query, memory) == <cos>` and
+    /// `uncertainty_given_state` reports `<unc>` (round-tripped through the state's
+    /// first token). Lets us test the combined-score ranking without a real model.
+    struct MockEmbedder;
+
+    impl Embedder for MockEmbedder {
+        fn dim(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, text: &str) -> Result<Embedding> {
+            if let Some(rest) = text.strip_prefix("m|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                let cos: f32 = parts[0].parse().unwrap();
+                let unc: f32 = parts[1].parse().unwrap();
+                let state = RuntimeState {
+                    schema_version: 0,
+                    token_ids: vec![(unc * 1000.0).round() as u32],
+                    position: 0,
+                    rng_seed: 0,
+                    rng_draws: 0,
+                    kv_blob: vec![],
+                };
+                Ok(Embedding {
+                    vector: vec![cos, 0.0],
+                    state: Some(state),
+                    tokens: 1,
+                })
+            } else {
+                Ok(Embedding {
+                    vector: vec![1.0, 0.0],
+                    state: None,
+                    tokens: 1,
+                })
+            }
+        }
+
+        fn uncertainty_given_state(
+            &self,
+            state: &RuntimeState,
+            _query: &str,
+        ) -> Result<Option<f32>> {
+            Ok(state.token_ids.first().map(|c| *c as f32 / 1000.0))
+        }
+    }
+
+    #[test]
+    fn combined_score_does_not_overturn_a_clear_cosine_lead() {
+        // m_001: cosine .90, uncertainty .90 → combined .90 - .15*.90 = .765
+        // m_002: cosine .50, uncertainty .00 → combined .50
+        let store = MemoryStore::new(Arc::new(MockEmbedder));
+        store.store("m|0.90|0.90", vec![]).unwrap();
+        store.store("m|0.50|0.00", vec![]).unwrap();
+        let ranked = store.rank_by_uncertainty("q", 2).unwrap();
+        assert_eq!(
+            ranked[0].hit.memory_id, "m_001",
+            "a clear cosine lead must survive a small uncertainty penalty"
+        );
+    }
+
+    #[test]
+    fn combined_score_breaks_a_near_tie_by_uncertainty() {
+        // m_001: cosine .80, uncertainty .90 → combined .80 - .15*.90 = .665
+        // m_002: cosine .78, uncertainty .00 → combined .78
+        // Cosine alone ranks m_001 first; the uncertainty penalty flips it.
+        let store = MemoryStore::new(Arc::new(MockEmbedder));
+        store.store("m|0.80|0.90", vec![]).unwrap();
+        store.store("m|0.78|0.00", vec![]).unwrap();
+        let ranked = store.rank_by_uncertainty("q", 2).unwrap();
+        assert_eq!(
+            ranked[0].hit.memory_id, "m_002",
+            "a near cosine tie should be broken by lower uncertainty"
+        );
+        assert!(
+            ranked[0].hit.score < ranked[1].hit.score,
+            "the winner has the lower cosine but the lower uncertainty"
+        );
+    }
+
+    #[test]
+    fn select_lambda_zero_is_pure_cosine() {
+        // Same near-tie, but with the penalty disabled → highest cosine wins.
+        let store = MemoryStore::new(Arc::new(MockEmbedder)).with_select_lambda(0.0);
+        store.store("m|0.80|0.90", vec![]).unwrap();
+        store.store("m|0.78|0.00", vec![]).unwrap();
+        let ranked = store.rank_by_uncertainty("q", 2).unwrap();
+        assert_eq!(
+            ranked[0].hit.memory_id, "m_001",
+            "lambda = 0 → pure cosine, highest cosine wins"
+        );
     }
 }

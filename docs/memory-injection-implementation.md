@@ -98,14 +98,28 @@ UncertaintyRouter::new(store.clone(), 0.55)  // threshold = normalisierte Entrop
 Ohne candle-Modell (z. B. `HashEmbedder`) liefert das Signal `None` → der Router
 skippt sauber mit Begründung.
 
-**SeaKR-Selektion (welcher State?):** Feuert der Trigger, wählt der Router nicht
-per Cosine, sondern per Unsicherheits-Reduktion: aus einem breiteren
-Cosine-Prefilter (`(top_k·2).max(4)`) wird jeder Kandidat re-gerankt, indem sein
-Latent-State restauriert (`set_state`), die Query teacher-geforct und die Entropie
-der finalen Logits gemessen wird (`MemoryStore::select_by_uncertainty`). Der
-Kandidat mit der **niedrigsten** Rest-Unsicherheit gewinnt — SeaKRs „preserve the
-snippet that reduces uncertainty to the utmost". Ohne Latent-State (Hash-Store)
-fällt die Selektion stabil auf Cosine-Reihenfolge zurück.
+**SeaKR-Selektion (welcher State?):** Feuert der Trigger, wählt der Router per
+**kombiniertem Score** statt reiner Unsicherheit: aus einem breiteren
+Cosine-Prefilter (`(top_k·2).max(4)`) wird jeder Kandidat bewertet, indem sein
+Latent-State restauriert (`set_state`), die Query teacher-geforct und die Rest-
+Entropie der finalen Logits gemessen wird (`MemoryStore::rank_by_uncertainty` /
+`select_by_uncertainty`). Der Ranking-Schlüssel ist
+
+```
+combined = cosine − λ · residual_uncertainty        (λ = DEFAULT_SELECT_LAMBDA = 0.15)
+```
+
+und wird absteigend sortiert. Weil `cosine ∈ [−1,1]`, `residual ∈ [0,1]` und der
+Penalty damit auf `[0, λ]` beschränkt ist, kann die Unsicherheit **nur nahe
+Cosine-Gleichstände umsortieren und niemals einen klaren Cosine-Vorsprung
+kippen**. Kandidaten ohne Latent-State/Signal (Hash-Store) tragen Penalty 0 →
+`combined = cosine` → stabiler Fallback auf Cosine-Reihenfolge. `λ` ist per
+`MemoryStore::with_select_lambda` einstellbar (`0.0` = reines Cosine).
+
+> **Warum kombiniert statt Ersatz:** Der Stresstest (§7) zeigte, dass das Single-
+> Pass-Entropie-Signal auf 1.5B/CPU zu schwach für ein *reines* Re-Ranking ist (es
+> verdrängte einmal die richtige Antwort). Das kombinierte Scoring nutzt die
+> Unsicherheit nur als Tie-Breaker und kann Cosine damit nie verschlechtern.
 
 ### 2.3 `LlmRouter` — Strategie C, Adaptive-RAG-Stil
 
@@ -291,6 +305,7 @@ Default-Ersatz für Cosine.
 | Priming-Payload | **Text**, kein Latent | Reasoner ist opak (`§1.1`); KV geht nur candle-intern |
 | Uncertainty-Ort | **candle**, nicht Reasoner | einziger Same-Model-Zugriff auf Logits/Hidden-States |
 | Uncertainty-Signal | predictive entropy (1 Pass) | O(1) statt SeaKRs 20×; für CPU-1.5B pro Turn tragbar |
+| Selektions-Score | `cosine − λ·residual` (λ=0.15) | Unsicherheit nur als Tie-Breaker; kann Cosine nie verschlechtern (§7-Befund) |
 | Priming-Frequenz | **einmal pro Konversation** | „Priming aus der ersten Eingabe"; kein Overhead pro Turn |
 | Router-Fehler | best-effort, nie fatal | Priming ist Optimierung, kein Muss |
 | Kopplung | Router liefert `context` selbst | `AgentLoop` bleibt von `MemoryStore` entkoppelt |
@@ -301,10 +316,13 @@ Default-Ersatz für Cosine.
 ## 9. Zurückgestellt / nächste Schritte
 
 - **SeaKR-Selektion** ✅ implementiert (`select_by_uncertainty` /
-  `rank_by_uncertainty` / `uncertainty_given_state`, §2.2) — aber **empirisch
-  schwach auf 1.5B/CPU** (§7-Stresstest). Nächste Schritte in Prioritätsreihenfolge:
-  1. **Kombiniertes Scoring** (Cosine × Residual-Uncertainty) statt reinem
-     Uncertainty-Ersatz, damit Selektion Cosine nie *verschlechtert*.
+  `rank_by_uncertainty` / `uncertainty_given_state`, §2.2). Nächste Schritte:
+  1. **Kombiniertes Scoring** ✅ umgesetzt — `combined = cosine − λ·residual`
+     (`DEFAULT_SELECT_LAMBDA = 0.15`, per `with_select_lambda` einstellbar). Penalty
+     auf `[0,λ]` beschränkt → Unsicherheit bricht nur Cosine-Ties, verschlechtert
+     Cosine nie. Verifiziert durch modellfreie Unit-Tests (Cosine-Dominanz,
+     Tie-Breaking, λ=0). Bleibt offen: `λ` empirisch tunen, sobald das
+     Uncertainty-Signal stärker ist.
   2. **Volle SeaKR-Uncertainty** (Gram-Determinant / Konsistenz-Eigenscore über
      k Samples via `get_state`→`set_state`+`step`×k, `inspector::kl_divergence`)
      statt Single-Pass-Entropie — als Upgrade in `CandleEmbedder`.
