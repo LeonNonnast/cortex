@@ -113,6 +113,33 @@ impl Embedder for HashEmbedder {
     }
 }
 
+/// How [`CandleEmbedder`] computes its self-aware uncertainty signal.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum UncertaintyMode {
+    /// Single-pass predictive entropy of the next-token distribution — cheap
+    /// (one forward pass), but a weak signal on small models (see the stress
+    /// test in `docs/memory-injection-implementation.md` §7).
+    #[default]
+    PredictiveEntropy,
+    /// SeaKR / INSIDE consistency EigenScore: sample `samples` short
+    /// continuations from the same prompt state and score how much their
+    /// mid-layer hidden states diverge (regularized log-det of their centered
+    /// Gram matrix). More faithful, but costs `samples × continuation` forward
+    /// passes. Its `[0,1]` value lives on a *different* scale than
+    /// [`PredictiveEntropy`](Self::PredictiveEntropy) — routing thresholds must
+    /// be re-tuned per mode.
+    Eigenscore { samples: usize },
+}
+
+/// Ridge added to the Gram diagonal before the log-det, so the EigenScore is
+/// finite even when sampled continuations are near-degenerate (identical).
+const EIGENSCORE_ALPHA: f64 = 1e-3;
+/// Tokens generated per sampled continuation. >1 so the trajectories actually
+/// diverge — a single step from a fixed state is sampler-independent (the
+/// forward pass is deterministic; only the *drawn token* varies), so divergence
+/// only shows once a sampled token feeds the next step.
+const EIGENSCORE_CONTINUATION: usize = 4;
+
 /// The vision-native embedder: runs the instrumented candle model, uses the
 /// last decoder layer's final-token hidden state as the embedding, and keeps the
 /// KV snapshot as the latent trace. The same backend is reused for `recall_latent`
@@ -120,6 +147,7 @@ impl Embedder for HashEmbedder {
 pub struct CandleEmbedder {
     backend: Mutex<CandleBackend>,
     dim: usize,
+    mode: UncertaintyMode,
 }
 
 impl CandleEmbedder {
@@ -134,7 +162,61 @@ impl CandleEmbedder {
         Ok(Self {
             backend: Mutex::new(backend),
             dim,
+            mode: UncertaintyMode::default(),
         })
+    }
+
+    /// Select how [`uncertainty`](Embedder::uncertainty) is computed
+    /// (default [`UncertaintyMode::PredictiveEntropy`]).
+    pub fn with_uncertainty_mode(mut self, mode: UncertaintyMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// SeaKR/INSIDE consistency uncertainty: sample `samples` short
+    /// continuations from the prompt state and measure how much their mid-layer
+    /// hidden states diverge. Higher = the model's own continuations disagree =
+    /// more uncertain. Returns `0.0` for an empty prompt or `samples < 2`.
+    fn eigenscore_uncertainty(&self, text: &str, samples: usize) -> Result<f32> {
+        let mut b = self.backend.lock().expect("candle embedder mutex poisoned");
+        let tokens = b.tokenize(text)?;
+        if tokens.is_empty() || samples < 2 {
+            return Ok(0.0);
+        }
+        // Prompt state to branch from: prefill greedy, then snapshot. The last
+        // token_id is the sampled-but-not-yet-forwarded continuation token (same
+        // convention as `resume_from_state`), i.e. the input to the first step.
+        b.prefill(&tokens, &SamplerConfig::greedy())?;
+        let base = b.get_state()?;
+        let first = *base
+            .token_ids
+            .last()
+            .context("prompt state has no tokens to continue from")?;
+
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(samples);
+        for i in 0..samples {
+            b.set_state(&base)?;
+            // temperature>0 with a per-sample seed → divergent trajectories.
+            let sampler = SamplerConfig {
+                temperature: 0.8,
+                top_p: None,
+                seed: 0x5EA4 + i as u64,
+            };
+            let mut input = first;
+            let mut mid_hidden: Option<Vec<f32>> = None;
+            for _ in 0..EIGENSCORE_CONTINUATION {
+                let step = b.step(input, &sampler)?;
+                input = step.token;
+                let per = &step.activations.per_layer;
+                if !per.is_empty() {
+                    mid_hidden = Some(per[per.len() / 2].clone()); // middle layer (INSIDE)
+                }
+            }
+            if let Some(h) = mid_hidden {
+                rows.push(h);
+            }
+        }
+        Ok(eigenscore_unit(&rows, EIGENSCORE_ALPHA))
     }
 }
 
@@ -164,12 +246,19 @@ impl Embedder for CandleEmbedder {
     }
 
     fn uncertainty(&self, text: &str) -> Result<Option<f32>> {
-        let mut b = self.backend.lock().expect("candle embedder mutex poisoned");
-        let tokens = b.tokenize(text)?;
-        // prefill returns the raw, sampler-independent next-token logits for the
-        // position after the prompt — the model's own "what comes next" belief.
-        let step = b.prefill(&tokens, &SamplerConfig::greedy())?;
-        Ok(Some(normalized_entropy(&step.logits)))
+        match self.mode {
+            UncertaintyMode::PredictiveEntropy => {
+                let mut b = self.backend.lock().expect("candle embedder mutex poisoned");
+                let tokens = b.tokenize(text)?;
+                // prefill returns the raw, sampler-independent next-token logits
+                // for the position after the prompt — the model's own belief.
+                let step = b.prefill(&tokens, &SamplerConfig::greedy())?;
+                Ok(Some(normalized_entropy(&step.logits)))
+            }
+            UncertaintyMode::Eigenscore { samples } => {
+                Ok(Some(self.eigenscore_uncertainty(text, samples)?))
+            }
+        }
     }
 
     fn uncertainty_given_state(&self, state: &RuntimeState, query: &str) -> Result<Option<f32>> {
@@ -257,6 +346,93 @@ fn normalized_entropy(logits: &[f32]) -> f32 {
         return 0.0;
     }
     (entropy / norm).clamp(0.0, 1.0) as f32
+}
+
+/// Log-determinant of `(G + alpha·I)`, where `G` is the k×k Gram matrix of the
+/// sample-mean-centered, L2-normalized `rows` (each row a hidden-state vector).
+/// This is the SeaKR/INSIDE EigenScore numerator: larger = the rows are more
+/// mutually diverse. Computed in f64 via Cholesky (`logdet = 2·Σ ln L_ii`);
+/// the `+alpha·I` ridge keeps the matrix positive-definite for degenerate rows.
+fn centered_gram_logdet(rows: &[Vec<f32>], alpha: f64) -> f64 {
+    let k = rows.len();
+    if k == 0 {
+        return 0.0;
+    }
+    // Copy to f64 and L2-normalize each row (scale-invariance).
+    let mut z: Vec<Vec<f64>> = rows
+        .iter()
+        .map(|r| {
+            let mut v: Vec<f64> = r.iter().map(|&x| x as f64).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > 1e-12 {
+                for x in v.iter_mut() {
+                    *x /= norm;
+                }
+            }
+            v
+        })
+        .collect();
+    // Center across samples: subtract the per-dimension mean over the k rows.
+    let dim = z.iter().map(|r| r.len()).max().unwrap_or(0);
+    for d in 0..dim {
+        let mean = z
+            .iter()
+            .map(|r| r.get(d).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / k as f64;
+        for r in z.iter_mut() {
+            if let Some(x) = r.get_mut(d) {
+                *x -= mean;
+            }
+        }
+    }
+    // Gram G = Z·Zᵀ (k×k), then add the ridge to the diagonal.
+    let mut g = vec![vec![0f64; k]; k];
+    for i in 0..k {
+        for j in 0..=i {
+            let dot: f64 = z[i].iter().zip(&z[j]).map(|(a, b)| a * b).sum();
+            g[i][j] = dot;
+            g[j][i] = dot;
+        }
+        g[i][i] += alpha;
+    }
+    // Cholesky: logdet = 2·Σ ln(L_ii).
+    let mut l = vec![vec![0f64; k]; k];
+    let mut logdet = 0f64;
+    for i in 0..k {
+        for j in 0..=i {
+            // Σ_{m<j} L_im·L_jm (both are already-computed columns of L).
+            let dot: f64 = l[i].iter().zip(&l[j]).take(j).map(|(a, b)| a * b).sum();
+            let sum = g[i][j] - dot;
+            if i == j {
+                let diag = sum.max(1e-12).sqrt();
+                l[i][i] = diag;
+                logdet += 2.0 * diag.ln();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    logdet
+}
+
+/// SeaKR/INSIDE consistency uncertainty in `[0,1]`: the per-sample EigenScore
+/// `logdet/k` mapped onto `[ln(alpha), 0]` → `[0, 1]`. Degenerate (identical)
+/// samples hit the theoretical minimum `ln(alpha)` → `0`; maximally diverse
+/// samples approach `1`. The mapping is monotonic in diversity, but its
+/// absolute scale differs from predictive entropy — thresholds are mode-specific.
+/// Returns `0.0` for fewer than two rows.
+fn eigenscore_unit(rows: &[Vec<f32>], alpha: f64) -> f32 {
+    let k = rows.len();
+    if k < 2 {
+        return 0.0;
+    }
+    let eigenscore = centered_gram_logdet(rows, alpha) / k as f64;
+    let min = alpha.ln(); // theoretical floor (all rows identical → G = 0)
+    if min >= 0.0 {
+        return 0.0;
+    }
+    (((eigenscore - min) / -min) as f32).clamp(0.0, 1.0)
 }
 
 // ─────────────────────────── Store ───────────────────────────
@@ -740,6 +916,65 @@ mod tests {
     fn normalized_entropy_degenerate_inputs() {
         assert_eq!(normalized_entropy(&[]), 0.0);
         assert_eq!(normalized_entropy(&[1.0]), 0.0);
+    }
+
+    #[test]
+    fn eigenscore_identical_samples_are_certain() {
+        // k identical hidden states → centered rows are all zero → Gram is the
+        // pure ridge → EigenScore hits its floor → ~0 uncertainty.
+        let rows = vec![vec![1.0f32, 2.0, 3.0, 4.0]; 5];
+        let u = eigenscore_unit(&rows, EIGENSCORE_ALPHA);
+        assert!(u < 0.02, "identical samples should be ~certain, got {u}");
+    }
+
+    #[test]
+    fn eigenscore_diverse_samples_are_uncertain() {
+        // Mutually orthogonal directions → maximally divergent → high score,
+        // and strictly greater than the identical (degenerate) case.
+        let diverse = vec![
+            vec![1.0f32, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+        ];
+        let identical = vec![vec![1.0f32, 0.0, 0.0, 0.0]; 4];
+        let u_div = eigenscore_unit(&diverse, EIGENSCORE_ALPHA);
+        let u_id = eigenscore_unit(&identical, EIGENSCORE_ALPHA);
+        assert!(
+            u_div > u_id,
+            "diverse ({u_div}) should exceed identical ({u_id})"
+        );
+        assert!(
+            u_div > 0.3,
+            "orthogonal samples should read as uncertain, got {u_div}"
+        );
+    }
+
+    #[test]
+    fn eigenscore_is_monotone_in_spread() {
+        // Same two-cluster shape, scaled by an increasing spread factor around a
+        // shared mean: more spread ⇒ not-smaller uncertainty.
+        let spread = |s: f32| -> Vec<Vec<f32>> {
+            vec![
+                vec![1.0 + s, 1.0, 0.5],
+                vec![1.0 - s, 1.0, 0.5],
+                vec![1.0, 1.0 + s, 0.5],
+                vec![1.0, 1.0 - s, 0.5],
+            ]
+        };
+        let low = eigenscore_unit(&spread(0.05), EIGENSCORE_ALPHA);
+        let mid = eigenscore_unit(&spread(0.3), EIGENSCORE_ALPHA);
+        let high = eigenscore_unit(&spread(1.0), EIGENSCORE_ALPHA);
+        assert!(
+            low <= mid + 1e-4 && mid <= high + 1e-4,
+            "not monotone: {low} {mid} {high}"
+        );
+    }
+
+    #[test]
+    fn eigenscore_degenerate_row_counts() {
+        assert_eq!(eigenscore_unit(&[], EIGENSCORE_ALPHA), 0.0);
+        assert_eq!(eigenscore_unit(&[vec![1.0f32, 2.0]], EIGENSCORE_ALPHA), 0.0);
     }
 
     #[test]

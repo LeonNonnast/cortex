@@ -157,26 +157,38 @@ gleichzeitig aktiv.
 
 ## 3. Das Uncertainty-Signal
 
-**Was:** normalisierte Shannon-Entropie der Next-Token-Verteilung.
-**Wo:** auf candle, nicht auf dem Reasoner (der ist opak).
-**Wie:**
+**Wo:** auf candle, nicht auf dem Reasoner (der ist opak). **Zwei wählbare Modi**
+(`UncertaintyMode`, Default `PredictiveEntropy`), gesetzt via
+`CandleEmbedder::with_uncertainty_mode(...)`:
 
+**Modus A — `PredictiveEntropy` (Default, billig, 1 Forward-Pass):**
 1. `MemoryStore::uncertainty(text)` → `Embedder::uncertainty(text)`.
-2. `CandleEmbedder::uncertainty`: `prefill(tokens)` liefert `StepResult.logits`
-   (rohe, sampler-unabhängige Verteilung für die Position nach dem Prompt).
-3. `normalized_entropy(logits)` (`memory.rs`): max-shift-stabiles Softmax,
-   `H = -Σ p·ln p`, normiert durch `ln(vocab)` → `[0,1]`. Peaked → ~0,
-   uniform → ~1. Akkumulation in f64.
+2. `CandleEmbedder`: `prefill(tokens)` liefert `StepResult.logits` (rohe,
+   sampler-unabhängige Verteilung für die Position nach dem Prompt).
+3. `normalized_entropy(logits)`: max-shift-stabiles Softmax, `H = -Σ p·ln p`,
+   normiert durch `ln(vocab)` → `[0,1]`. Peaked → ~0, uniform → ~1 (f64).
 
-Für Embedder ohne Modell (`HashEmbedder`) ist die Default-Trait-Methode `None` —
-nur ein Modell mit Logit-Zugriff (candle) kann das Signal liefern.
+**Modus B — `Eigenscore { samples }` (SeaKR/INSIDE, treuer, teurer):**
+1. `prefill` greedy, `get_state` = Basiszustand nach dem Prompt.
+2. `samples`× vom Basiszustand aus je `EIGENSCORE_CONTINUATION` (=4) Tokens
+   sampeln (temperature 0.8, per-Sample-Seed) — mehrere Tokens, weil ein
+   *einzelner* Step vom fixen State sampler-unabhängig ist (der Forward-Pass ist
+   deterministisch; nur der gezogene Token variiert), Divergenz entsteht erst,
+   wenn ein gesampelter Token den nächsten Step speist. Pro Sample den
+   Hidden-State der **mittleren Schicht** (`per_layer.len()/2`) sammeln.
+3. `eigenscore_unit(rows, α)` (`memory.rs`, reine f64-Lin-Alg, testbar): Zeilen
+   L2-normalisieren, über Samples zentrieren, Gram `G = Z·Zᵀ`, `logdet(G + α·I)`
+   via Cholesky, EigenScore `= logdet/k`. Mapping `[ln α, 0] → [0,1]` (α=1e-3):
+   identische Samples → theoretisches Minimum `ln α` → 0; maximal divergente → ~1.
+   Monotonie in Diversität ist getestet.
 
-> **Vereinfachung vs. Paper:** SeaKR nutzt den Gram-Matrix-Determinanten über
-> `k≈20` gesampelte EOS-Hidden-States (INSIDE). Hier: predictive entropy eines
-> einzelnen greedy-`prefill` — O(1) statt 20 Forward-Pässe, ein etablierter
-> Unsicherheits-Proxy und billig genug für CPU-1.5B pro Turn. Die candle-APIs für
-> die volle Variante (`get_state`→`set_state`+`step`×k, `inspector::kl_divergence`)
-> sind vorhanden; Upgrade ist lokal in `CandleEmbedder::uncertainty` möglich.
+Für Embedder ohne Modell (`HashEmbedder`) ist die Default-Trait-Methode `None`.
+
+> **Ehrlich:** Der `[0,1]`-Wert von Modus B liegt auf **anderer Skala** als Modus A
+> — Router-Thresholds sind pro Modus zu re-tunen. Modus B kostet
+> `samples × 4` Forward-Pässe; Default bleibt A (1 Pass), weil B auf CPU-1.5B pro
+> Turn teuer ist. B adressiert den §7-Befund (A zu schwach), muss aber selbst noch
+> live gegen Distraktoren evaluiert werden.
 
 ---
 
@@ -290,11 +302,12 @@ das Single-Pass-Predictive-Entropy-Signal ist auf einem 1.5B-CPU-Modell **zu
 schwach**: Residuals liegen im engen Band 0.40–0.49 (Spannweite ~0.03), 1× korrekt
 diskriminiert, 1× die richtige Antwort aktiv verdrängt. Der Trigger feuerte in
 keiner Query (0.374 / 0.459 < 0.55). **Reines Uncertainty-Re-Ranking schlägt hier
-Cosine nicht** — es kann sogar schaden. Konsequenz (siehe §9): entweder die volle
-SeaKR-Variante (Gram-Determinant/Konsistenz über k Samples), ein größeres Modell,
-oder eine *Kombination* Cosine × Uncertainty statt reinem Ersatz. Bis dahin ist die
-Selektion als *optionaler, konservativ getriggerter* Pfad zu behandeln, nicht als
-Default-Ersatz für Cosine.
+Cosine nicht** — es kann sogar schaden. Als Konsequenz sind beide Gegenmaßnahmen
+umgesetzt (§9): **kombiniertes Scoring** (`cosine − λ·residual`, §2.2), das die
+Unsicherheit auf einen Tie-Breaker beschränkt und Cosine nie verschlechtern kann,
+und die **volle SeaKR-Uncertainty** (`UncertaintyMode::Eigenscore`, §3) als
+treuerer, wählbarer Konsistenz-Score. Offen bleibt die Live-Evaluation an
+Distraktoren und ein größeres candle-Modell.
 
 ---
 
@@ -304,7 +317,7 @@ Default-Ersatz für Cosine.
 |---|---|---|
 | Priming-Payload | **Text**, kein Latent | Reasoner ist opak (`§1.1`); KV geht nur candle-intern |
 | Uncertainty-Ort | **candle**, nicht Reasoner | einziger Same-Model-Zugriff auf Logits/Hidden-States |
-| Uncertainty-Signal | predictive entropy (1 Pass) | O(1) statt SeaKRs 20×; für CPU-1.5B pro Turn tragbar |
+| Uncertainty-Signal | 2 Modi: predictive entropy (Default) **+ EigenScore** | Default 1 Pass für CPU-1.5B; EigenScore (SeaKR/INSIDE) wählbar für treueren, teureren Konsistenz-Score |
 | Selektions-Score | `cosine − λ·residual` (λ=0.15) | Unsicherheit nur als Tie-Breaker; kann Cosine nie verschlechtern (§7-Befund) |
 | Priming-Frequenz | **einmal pro Konversation** | „Priming aus der ersten Eingabe"; kein Overhead pro Turn |
 | Router-Fehler | best-effort, nie fatal | Priming ist Optimierung, kein Muss |
@@ -316,16 +329,18 @@ Default-Ersatz für Cosine.
 ## 9. Zurückgestellt / nächste Schritte
 
 - **SeaKR-Selektion** ✅ implementiert (`select_by_uncertainty` /
-  `rank_by_uncertainty` / `uncertainty_given_state`, §2.2). Nächste Schritte:
-  1. **Kombiniertes Scoring** ✅ umgesetzt — `combined = cosine − λ·residual`
+  `rank_by_uncertainty` / `uncertainty_given_state`, §2.2). Beide im §7-Stresstest
+  angestoßenen Verbesserungen sind jetzt umgesetzt:
+  1. **Kombiniertes Scoring** ✅ — `combined = cosine − λ·residual`
      (`DEFAULT_SELECT_LAMBDA = 0.15`, per `with_select_lambda` einstellbar). Penalty
      auf `[0,λ]` beschränkt → Unsicherheit bricht nur Cosine-Ties, verschlechtert
      Cosine nie. Verifiziert durch modellfreie Unit-Tests (Cosine-Dominanz,
-     Tie-Breaking, λ=0). Bleibt offen: `λ` empirisch tunen, sobald das
-     Uncertainty-Signal stärker ist.
-  2. **Volle SeaKR-Uncertainty** (Gram-Determinant / Konsistenz-Eigenscore über
-     k Samples via `get_state`→`set_state`+`step`×k, `inspector::kl_divergence`)
-     statt Single-Pass-Entropie — als Upgrade in `CandleEmbedder`.
+     Tie-Breaking, λ=0). Offen: `λ` empirisch tunen, sobald das Signal stärker ist.
+  2. **Volle SeaKR-Uncertainty** ✅ — `UncertaintyMode::Eigenscore` (§3):
+     Konsistenz-EigenScore über k gesampelte Continuations (`centered_gram_logdet`
+     via Cholesky), wählbar neben predictive entropy (Default). Offen: live gegen
+     Distraktoren evaluieren und ggf. auch `uncertainty_given_state` (Selektion)
+     auf EigenScore umstellen.
   3. Signal an einem **größeren candle-Modell** gegentesten (1.5B ist evtl. zu klein).
 - **Strategie B (Description-based Auto-Routing)** und **D (Static Scope
   Binding):** über `MemoryRouter` trivial ergänzbar (ein `StaticRouter` /

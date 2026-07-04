@@ -26,6 +26,7 @@ mod tool;
 pub use agent::AgentLoop;
 pub use memory::{
     memory_tools, CandleEmbedder, Embedder, Embedding, HashEmbedder, Hit, MemoryStore, Ranked,
+    UncertaintyMode,
 };
 pub use router::{
     EmbeddingRouter, LayeredRouter, LlmRouter, MemoryRouter, RouteDecision, UncertaintyRouter,
