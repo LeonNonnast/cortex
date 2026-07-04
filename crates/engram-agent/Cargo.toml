@@ -1,0 +1,27 @@
+[package]
+name = "engram-agent"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# engram-agent: the orchestrator. An AgentLoop drives a `Reasoner` (engram-soma)
+# with a schemars-typed ToolRegistry; memory tools back onto candle as a
+# latent-memory scratchpad. See docs/impl-plan-soma-agent.md §4.
+[lib]
+name = "engram_agent"
+path = "src/lib.rs"
+
+[dependencies]
+engram-soma = { path = "../engram-soma" }
+engram-core = { path = "../engram-core" }
+engram-backend-candle = { path = "../engram-backend-candle" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+schemars = "1.2.1"
+
+[features]
+# Pass through to run the candle memory embedder on CUDA.
+cuda = ["engram-backend-candle/cuda"]

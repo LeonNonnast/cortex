@@ -9,6 +9,7 @@ members = [
     "crates/engram-mcp",
     "crates/engram-web",
     "crates/engram-soma",
+    "crates/engram-agent",
 ]
 
 [workspace.package]
