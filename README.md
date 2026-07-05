@@ -42,6 +42,22 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
   L2-norm bars, resume/branch, diff heatmap, probe) over the same `engram-deck`
   engine. Differs from the MCP deck only in transport.
 
+### Agent / memory axis (orthogonal to the Flight Decks)
+
+- **`crates/engram-soma`** — the "soma" reasoner: an OpenAI-compatible chat client
+  (Ollama today, vLLM on bigger hardware) behind a transport-agnostic `Reasoner`
+  trait. Deliberately **not** an engram `Backend` — a serving engine can't expose an
+  opaque KV snapshot, so true latent snapshot/branch/gist stays in
+  `engram-backend-candle`.
+- **`crates/engram-agent`** — the orchestrator: an `AgentLoop` drives the soma
+  reasoner with a typed `ToolRegistry` (reason → tool call → dispatch → feed back).
+  The memory tools back onto candle as a **latent-memory scratchpad** (`store`
+  prefills content and keeps the KV trace; `recall` does embedding top-k). Injection
+  is layered — an `EmbeddingRouter` (cosine threshold), `LlmRouter` (Adaptive-RAG
+  classification) and `UncertaintyRouter` (SeaKR/INSIDE-style, candle's own
+  next-token entropy / EigenScore) composed via `LayeredRouter` — with combined
+  cosine×uncertainty selection scoring.
+
 ## Status
 
 - **Slice 0 ✅** — load model, deterministic generation, per-layer L2-norm export.
@@ -57,7 +73,14 @@ engram-backend-candle                ← vendored + instrumented Qwen2 forward
 - **Web ✅** — fourth Flight Deck: `engram-web` serves a browser UI over the shared
   `engram-deck` engine (HTTP transport); all four decks interoperate via one
   on-disk snapshot format. Layer split proved four times over.
-- MVP complete. Backlog: MCP HTTP/SSE transport, heatmap viz, amortized KV-gist encoder.
+- **Amortized KV-encoder ✅** (Roadmap 4.1) — one small cross-attention encoder
+  projects a doc's full KV into `k` gist tokens in a single forward pass; trains on
+  one probe set and generalizes to held-out docs (`engram learn-kv-encoder`).
+- **Soma + Agent ✅** — `engram-soma` (OpenAI-compatible reasoner) driven by
+  `engram-agent`'s tool loop with a candle-backed latent-memory scratchpad and
+  layered memory injection (embedding / LLM / uncertainty routers). Exposed as
+  `engram agent`.
+- MVP complete. Backlog: MCP HTTP/SSE transport, heatmap viz.
 
 ## Quickstart
 
@@ -89,6 +112,21 @@ cargo build -p engram-cli
 # Learned KV-gist (Roadmap 4.1): trim k gist KV tokens/layer to the full-KV
 # distribution (probe-KL as training loss). At ~7% of the KV, matches int8ch.
 ./target/debug/engram learn-kv-gist --k 8 --steps 80
+
+# Amortized KV-encoder (Roadmap 4.1): train ONE cross-attention encoder that
+# projects a doc's full KV into k gist tokens, then apply it to held-out docs.
+# Reports train vs. held-out KL — does latent→latent projection generalize?
+./target/debug/engram learn-kv-encoder --k 8 --steps 300
+```
+
+Soma agent loop (`engram-soma` reasoner + `engram-agent` latent memory tools).
+Single-shot with `--prompt`, or an interactive REPL when omitted. Needs an
+OpenAI-compatible endpoint (Ollama by default); `--embedder candle` uses the
+latent embedder instead of the instant non-semantic `hash` default:
+
+```bash
+./target/debug/engram agent --prompt "Remember my name is Leon, then greet me."
+./target/debug/engram agent --embedder candle --verbose   # interactive REPL, logs tool calls
 ```
 
 Interactive steering dial (second Flight Deck):
