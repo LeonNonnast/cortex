@@ -17,13 +17,22 @@ Qwen2 on [candle](https://github.com/huggingface/candle)) rather than using a bl
 ## Architecture (three layers — Wireshark/DevTools model)
 
 ```
-Flight Deck (CLI / Web / MCP)        ← austauschbare Beobachter
+Flight Deck (CLI / TUI / Web / MCP)  ← austauschbare Beobachter
         │  engram-Protokoll (Tap): serde events
 engram-core                          ← orchestration, state, snapshot tree, inspector
         │  Backend trait (activations cross as plain f32 vectors)
 engram-backend-candle                ← vendored + instrumented Qwen2 forward
         │
        LLM
+```
+
+Orthogonal dazu die Agent-/Memory-Achse (nutzt den candle-Backend für latentes
+Gedächtnis, ein externes Serving-Engine zum Schlussfolgern):
+
+```
+engram-agent  (AgentLoop + memory tools)   ← reason → tool call → dispatch → feed back
+      ├─ engram-soma (Reasoner) ─────────→ external OpenAI-compatible engine (Ollama/vLLM)
+      └─ latent-memory scratchpad ───────→ engram-backend-candle (KV store / recall)
 ```
 
 - **`crates/engram-core`** — backend-agnostic spine (no inference engine dependency).
